@@ -391,6 +391,7 @@ def set_state(user: dict, doc_id: int, to: str, comment: str = "", co_id: int | 
     order (or another recorded decision) does it; ``reason`` accepts a self-approval or open duplicates where the
     settings allow it; ``replacement`` names the part that replaces one made spares only."""
     from . import release_rules as rules
+    from . import workflows
     from .web import ROLE_LEVEL
     if to not in STATES:
         raise bad("Unknown state")
@@ -403,6 +404,13 @@ def set_state(user: dict, doc_id: int, to: str, comment: str = "", co_id: int | 
         need = ALLOWED.get((frm, to))
         if not need:
             raise conflict(f"Cannot move from {STATE_LABEL[frm]} to {STATE_LABEL[to]}.", "bad_transition")
+        profile = workflows.profile_for(d)
+        if profile and profile["engineer_can_release"]:
+            # a workflow profile may let an engineer release without the approver role
+            if (frm, to) == ("in_review", "released"):
+                need = "engineer"
+            elif (frm, to) == ("in_work", "released") and profile["allow_direct_release"]:
+                need = "engineer"
         if ROLE_LEVEL[user["role"]] < ROLE_LEVEL[need]:
             raise forbidden(f"Moving to {STATE_LABEL[to]} needs the {need} role.")
         if d["checked_out_by"]:
@@ -496,6 +504,11 @@ def revise(user: dict, doc_id: int, comment: str = "", co_id: int | None = None,
         if d["state"] != "released":
             raise conflict("Only released files can be revised. This one is still "
                            f"{STATE_LABEL[d['state']].lower()} and can be edited directly.", "not_released")
+        from . import workflows
+        profile = workflows.profile_for(d)
+        if profile and profile["require_eco_after_release"] and co_id is None:
+            raise conflict("This file's workflow starts a new revision through a change order. "
+                           "Add it to one with the action 'revise'.", "eco_required")
         new_rev = next_revision(d["revision"])
         db.update("documents", doc_id, {"revision": new_rev, "state": "in_work", "updated_at": db.now()})
         _event(d, "in_work", user["id"], comment or f"Revised from {d['revision']}", co_id, from_state="released",
@@ -552,6 +565,10 @@ def doc_summary(d: dict, users: dict | None = None) -> dict:
         "created_by": d["created_by"],
         "type_label": cadproc.CAD_LABEL.get(d["ext"], d["ext"].upper() + " file" if d["ext"] else "File"),
     }
+    from . import workflows
+    profile = workflows.profile_for(d)
+    if profile:
+        out["workflow_profile"] = workflows.summary(profile)
     return out
 
 

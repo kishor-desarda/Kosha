@@ -322,6 +322,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "allow_self_approval_with_reason": False,
     # spares only and obsolete are decided through a change order
     "obsolete_needs_change_order": True,
+    # workflow profiles (Admin › Rules): [] keeps Kosha's normal review and release rules for every file
+    "workflow_profiles": [],
     # released PDFs leave Kosha with a line naming the person, the date and this wording (specification 15.3)
     "watermark_downloads": True,
     "watermark_text": "Company confidential",

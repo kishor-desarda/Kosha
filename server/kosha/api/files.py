@@ -138,9 +138,14 @@ def actions_for(d: dict, user: dict) -> dict:
 
     need_eng = "You have view-only access." if lvl < 1 else ""
     eco_req = db.get_setting("require_eco_for_release")
-    from .. import release_rules
+    from .. import release_rules, workflows
+    profile = workflows.profile_for(d)
+    engineer_release = bool(profile and profile["engineer_can_release"])
+    direct_release = bool(profile and profile["allow_direct_release"])
+    may_release = lvl >= ROLE_LEVEL["approver"] or (
+        engineer_release and lvl >= ROLE_LEVEL["engineer"] and (st != "in_work" or direct_release))
     not_ready = release_rules.review_problems(d) if st == "in_work" and lvl >= 1 else []
-    own = release_rules.release_problems(user, d) if st in ("in_work", "in_review") and lvl >= ROLE_LEVEL["approver"] else []
+    own = release_rules.release_problems(user, d) if st in ("in_work", "in_review") and may_release else []
     # a reason can accept what release_problems found when the settings allow it (self-approval, open duplicates)
     reason_helps = bool(own) and (db.get_setting("allow_self_approval_with_reason") or "duplicates" in " ".join(own)) \
         and not any("someone else must approve" in p for p in own)
@@ -157,15 +162,20 @@ def actions_for(d: dict, user: dict) -> dict:
                     need_eng or ("Check it in first." if d["checked_out_by"] else
                                  " ".join(not_ready) if not_ready else "Only files in work can be submitted.")),
         "send_back": a(st == "in_review" and lvl >= 1, "Only files in review can be sent back."),
-        "release": a(lvl >= ROLE_LEVEL["approver"] and st in ("in_work", "in_review") and not d["checked_out_by"]
+        "release": a(may_release and st in ("in_work", "in_review") and not d["checked_out_by"]
                      and not eco_req and (not own or reason_helps) and not (st == "in_work" and not_ready),
-                     "Releasing needs the approver role." if lvl < ROLE_LEVEL["approver"] else
+                     need_eng if lvl < ROLE_LEVEL["engineer"] else
+                     "Releasing needs the approver role." if lvl < ROLE_LEVEL["approver"] and not engineer_release else
+                     "This file's workflow needs a review before release." if lvl < ROLE_LEVEL["approver"]
+                     and engineer_release and st == "in_work" and not direct_release else
                      "Check it in first." if d["checked_out_by"] else
                      "Release through a change order." if eco_req else
                      " ".join(not_ready) if st == "in_work" and not_ready else
                      " ".join(own) if own else "Already released or obsolete."),
         "release_needs_reason": reason_helps, "release_why": " ".join(own),
-        "revise": a(lvl >= 1 and st == "released", need_eng or "Only released files are revised; this one can be edited directly."),
+        "revise": a(lvl >= 1 and st == "released" and not (profile and profile["require_eco_after_release"]),
+                    need_eng or ("Only released files are revised; this one can be edited directly." if st != "released"
+                                 else "This file's workflow starts a new revision through a change order.")),
         "obsolete": a(lvl >= ROLE_LEVEL["approver"] and st in lifecycle.LIVE_STATES
                       and not db.get_setting("obsolete_needs_change_order"),
                       "Needs the approver role and a released file." if lvl < ROLE_LEVEL["approver"] or

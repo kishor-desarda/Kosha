@@ -14,7 +14,7 @@ All problems are reported together, so the engineer fixes them in one go.
 """
 from __future__ import annotations
 
-from . import db
+from . import db, workflows
 from .web import ApiError
 
 FIELD_LABEL = {"description": "description", "material": "material", "weight_kg": "weight", "uom": "unit",
@@ -46,14 +46,18 @@ def category_of(part_number: str) -> dict | None:
 def review_problems(d: dict, co_id: int | None = None) -> list[str]:
     out: list[str] = []
     item = db.one("SELECT * FROM items WHERE id = ?", (d["item_id"],)) if d.get("item_id") else None
-    if d["doc_type"] in ("part", "assembly", "model", "drawing") and not item:
+    profile = workflows.profile_for(d, item)
+    if d["doc_type"] in ("part", "assembly", "model", "drawing") and not item \
+            and (profile is None or profile["require_part_number"]):
         out.append("Give the file its part number first (Properties).")
     if item:
         if not (item["description"] or "").strip():
             out.append(f"{item['part_number']} has no description.")
         cat = category_of(item["part_number"])
         needed = list((cat or {}).get("required") or [])
-        if item["make_buy"] == "make" and item["item_type"] != "assembly" and d["doc_type"] != "assembly" \
+        if profile is not None and not profile["require_material"]:
+            needed = [f for f in needed if f != "material"]
+        elif item["make_buy"] == "make" and item["item_type"] != "assembly" and d["doc_type"] != "assembly" \
                 and "material" not in needed:
             needed.append("material")
         for f in needed:
@@ -104,8 +108,10 @@ def four_eyes_applies(item: dict | None) -> bool:
 def release_problems(user: dict, d: dict, reason: str = "") -> list[str]:
     out: list[str] = []
     item = db.one("SELECT * FROM items WHERE id = ?", (d["item_id"],)) if d.get("item_id") else None
+    profile = workflows.profile_for(d, item)
+    four_eyes = profile is None or profile["require_four_eyes"]
     last = db.one("SELECT created_by FROM versions WHERE document_id = ? ORDER BY version DESC LIMIT 1", (d["id"],))
-    if last and last["created_by"] == user["id"] and four_eyes_applies(item):
+    if last and last["created_by"] == user["id"] and four_eyes and four_eyes_applies(item):
         if not db.get_setting("allow_self_approval_with_reason"):
             out.append("You made the last change to this file, so someone else must approve it (four-eyes rule).")
         elif len((reason or "").strip()) < 5:
