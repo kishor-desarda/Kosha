@@ -31,12 +31,13 @@ import { renderShop } from './shop.js';
 import { renderLegacy } from './legacy.js';
 import { maybeStartTour, startTour } from './tour.js';
 
-const NAV_KEY = { home: 'nav.home', kosha: 'nav.explorer', inputs: 'nav.inputs', boms: 'nav.boms', changes: 'nav.changes',
-  deviations: 'nav.deviations', quality: 'nav.quality', erp: 'nav.erp', common: 'nav.duplicates', library: 'nav.library', projects: 'nav.my_projects' };
+const NAV_KEY = { home: 'nav.home', kosha: 'nav.explorer', projects: 'nav.projects', inputs: 'nav.inputs', boms: 'nav.boms', changes: 'nav.changes',
+  deviations: 'nav.deviations', quality: 'nav.quality', erp: 'nav.erp', common: 'nav.duplicates', library: 'nav.library' };
 const NAV = [
   ['home', 'Home', 'home', '#/home'],
   ['kosha', 'Explorer', 'kosha', '#/files'],
-  ['inputs', 'Inputs', 'layers', '#/inputs'],
+  ['projects', 'Projects', 'layers', '#/projects'],
+  ['inputs', 'Inputs', 'file', '#/inputs'],
   ['boms', 'BOMs', 'bom', '#/boms'],
   ['changes', 'Changes', 'change', '#/changes'],
   ['deviations', 'Deviations', 'warn', '#/deviations'],
@@ -86,8 +87,8 @@ const ROUTES = [
   [/^#\/search$/, 'search', () => renderSearch],
   [/^#\/inputs$/, 'inputs', () => renderInputs],
   [/^#\/input\/(\d+)$/, 'inputs', () => renderInput],
-  [/^#\/projects$/, 'inputs', () => renderProjects],
-  [/^#\/project\/(\d+)$/, 'inputs', () => renderProject],
+  [/^#\/projects$/, 'projects', () => renderProjects],
+  [/^#\/project\/(\d+)$/, 'projects', () => renderProject],
   [/^#\/ask$/, 'search', () => renderAsk],
   [/^#\/shop$/, 'search', () => renderShop],
   [/^#\/legacy\/(\d+)$/, 'admin', () => renderLegacy],
@@ -114,7 +115,8 @@ function buildShell() {
   const links = {};
   for (const [key, label, ic, href] of (isVendor() ? VENDOR_NAV : NAV)) {
     const badge = h('span', { class: 'badge', hidden: true });
-    const a = h('a', { href }, icon(ic, 22), t(NAV_KEY[key], label), badge);
+    const navKey = isVendor() && key === 'projects' ? 'nav.my_projects' : NAV_KEY[key];
+    const a = h('a', { href }, icon(ic, 22), t(navKey, label), badge);
     links[key] = { a, badge };
     rail.appendChild(a);
   }
@@ -166,7 +168,7 @@ function buildShell() {
   refreshBadges();
   const list = (isVendor() ? VENDOR_NAV : NAV).map(([key, label, ic, href]) => [t(NAV_KEY[key], label), ic, href]);
   if (S.user.role === 'admin' || S.user.role === 'approver') list.push([t('nav.admin', 'Admin'), 'admin', '#/admin']);
-  if (can('engineer') && !isVendor()) list.push(['Transmittals', 'external', '#/transmittals'], ['My share links', 'link', '#/shares'], ['Machines', 'cube', '#/machines'], ['Change requests', 'change', '#/ecrs'], ['Projects', 'layers', '#/projects'], ['Recycle bin', 'trash', '#/bin']);
+  if (can('engineer') && !isVendor()) list.push(['Transmittals', 'external', '#/transmittals'], ['My share links', 'link', '#/shares'], ['Machines', 'cube', '#/machines'], ['Change requests', 'change', '#/ecrs'], ['Recycle bin', 'trash', '#/bin']);
   if (!isVendor()) list.push([t('shop.title', 'Shop view'), 'qr', '#/shop']);
   setScreens(list);
   maybeStartTour();
