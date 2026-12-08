@@ -106,4 +106,21 @@ namespace Kosha.CadCore
         /// <summary>Exports a 2D drawing document to PDF bytes; returns null when unsupported or failed.</summary>
         byte[] ExportDrawingPdf(CadDocument doc);
     }
+
+    /// <summary>
+    /// Optional capability for CAD hosts that can copy a document while remapping the files it references and
+    /// can repoint an existing assembly at a renamed or moved child. Without it the session copies files with
+    /// plain file operations, so cloned assemblies keep their old references.
+    /// </summary>
+    public interface ICadHostReferences
+    {
+        /// <summary>
+        /// Saves a copy of <paramref name="sourcePath"/> as <paramref name="targetPath"/>; each old child path in
+        /// <paramref name="childReferenceMap"/> becomes the path the copied document should reference instead.
+        /// </summary>
+        bool CopyDocument(string sourcePath, string targetPath, IDictionary<string, string> childReferenceMap);
+
+        /// <summary>Changes the file that <paramref name="parentPath"/> references from the old child to the new one.</summary>
+        bool ReplaceReference(string parentPath, string oldChildPath, string newChildPath);
+    }
 }

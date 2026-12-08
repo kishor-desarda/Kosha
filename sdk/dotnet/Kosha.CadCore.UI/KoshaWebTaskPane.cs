@@ -575,6 +575,73 @@ namespace Kosha.CadCore.UI
                     };
                 }
 
+                case "copyTree":
+                {
+                    var doc = host.ActiveDocument ?? throw new InvalidOperationException(
+                        "Open the assembly or part to clone in " + host.ProgramName + " first.");
+                    var opts = new CopyTreeOptions
+                    {
+                        TargetKoshaFolder = p.Value<string>("targetKoshaFolder") ?? "Kosha",
+                        PartNumberPrefix = p.Value<string>("partNumberPrefix") ?? "",
+                        ProjectCode = p.Value<string>("projectCode") ?? "",
+                        Comment = p.Value<string>("comment") ?? "",
+                        CopySiblingDrawings = p.Value<bool?>("includeDrawings") ?? true,
+                        KeepCheckedOut = p.Value<bool?>("keepCheckedOut") ?? false,
+                    };
+                    if (p["overrides"] is JObject ovObj)
+                    {
+                        foreach (var prop in ovObj.Properties())
+                        {
+                            var o = prop.Value as JObject;
+                            if (o == null) continue;
+                            CopyTreeAction action = CopyTreeAction.Copy;
+                            Enum.TryParse(o.Value<string>("action") ?? "", true, out action);
+                            opts.Overrides[prop.Name] = new CopyTreeItemOverride
+                            {
+                                Action = action,
+                                NewPartNumber = o.Value<string>("partNumber") ?? "",
+                                NewFileName = o.Value<string>("fileName") ?? "",
+                                TargetFolder = o.Value<string>("targetFolder") ?? "",
+                                ReplacePath = o.Value<string>("replacePath") ?? "",
+                                Description = o.Value<string>("description") ?? "",
+                            };
+                        }
+                    }
+                    var res = await session.CopyTreeAsync(doc, opts);
+                    return new
+                    {
+                        summary = res.Summary(),
+                        ok = res.Ok,
+                        copied = res.Copied.Select(x => new
+                        {
+                            sourceFileName = x.SourceFileName, fileName = x.FileName, path = x.Path,
+                            folder = x.Folder, partNumber = x.PartNumber, docId = x.DocId, drawing = x.IsDrawing,
+                        }).ToList(),
+                        reused = res.Reused,
+                        skipped = res.Skipped,
+                        errors = res.Errors,
+                    };
+                }
+
+                case "renameOrMove":
+                {
+                    var doc = host.ActiveDocument ?? throw new InvalidOperationException(
+                        "Open the file to rename or move in " + host.ProgramName + " first.");
+                    var st = await session.DescribeAsync(doc);
+                    if (!st.IsInKosha)
+                        throw new InvalidOperationException("This file is not in Kosha yet. Check it in first.");
+                    var res = await session.RenameOrMoveAsync(st, p.Value<string>("koshaFolder") ?? "",
+                        p.Value<string>("fileName") ?? "", p.Value<string>("partNumber") ?? "",
+                        p.Value<string>("reason") ?? "");
+                    return new
+                    {
+                        summary = res.Summary(), ok = res.Ok, documentId = res.DocumentId,
+                        oldPath = res.OldPath, path = res.NewPath, fileName = res.FileName,
+                        folder = res.Folder, partNumber = res.PartNumber,
+                        updatedReferences = res.UpdatedReferences, skipped = res.Skipped, errors = res.Errors,
+                    };
+                }
+
                 case "saveActiveToFolder":
                 {
                     string folder = p.Value<string>("koshaFolder") ?? "";

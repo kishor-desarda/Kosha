@@ -572,6 +572,149 @@ namespace Kosha.CadCore.Tests
             Assert.That((string)drwAsm.Props["part_number"], Is.EqualTo("1002-000"));
             Assert.That(drwAsm.DrawingPdf, Is.Not.Null);
         }
+
+        [Test]
+        public async Task CopyTree_CopiesChildrenAndRemapsReferencesDeepestFirst_AndReusesMarkedParts()
+        {
+            var shaft = host.Add(Ws("Products", "MX-200-010 Shaft.sldprt"), CadDocumentKind.Part, "shaft",
+                new Dictionary<string, string> { ["PartNo"] = "MX-200-010", ["Description"] = "SHAFT", ["Material"] = "Steel" });
+            var bearing = host.Add(Ws("Products", "STD-BH-2208 Bearing.sldprt"), CadDocumentKind.Part, "bearing",
+                new Dictionary<string, string> { ["PartNo"] = "STD-BH-2208", ["Description"] = "BEARING" });
+            var sub = host.Add(Ws("Products", "MX-200-020 Gearbox.sldasm"), CadDocumentKind.Assembly, "sub");
+            var root = host.Add(Ws("Products", "MX-200-000 Mixer.sldasm"), CadDocumentKind.Assembly, "root");
+            host.References[sub.Path] = new List<CadDocument> { shaft, bearing };
+            host.References[root.Path] = new List<CadDocument> { shaft, bearing, sub };
+            host.Active = root;
+            var originalActive = host.ActiveDocument;
+
+            var outcome = await session.CopyTreeAsync(root, new CopyTreeOptions
+            {
+                TargetKoshaFolder = "Kosha/Products/Clones",
+                PartNumberPrefix = "CL-200-",
+                ProjectCode = "PRJ-26-020",
+                CopySiblingDrawings = false,
+                Overrides =
+                {
+                    [bearing.Path] = new CopyTreeItemOverride { Action = CopyTreeAction.Reuse },
+                },
+            });
+
+            Assert.That(outcome.Errors, Is.Empty, outcome.Summary());
+            Assert.That(outcome.Copied.Select(x => x.SourceFileName), Is.EqualTo(new[]
+                { "MX-200-010 Shaft.sldprt", "MX-200-020 Gearbox.sldasm", "MX-200-000 Mixer.sldasm" }), "deepest first");
+            Assert.That(outcome.Reused, Is.EqualTo(new[] { "STD-BH-2208 Bearing.sldprt" }));
+            Assert.That(server.NumberPrefixes, Is.All.EqualTo("CL-200-"));
+            Assert.That(server.NumberPrefixes.Count, Is.EqualTo(3), "one new number for every copied file");
+
+            string copiedShaft = Ws("Products", "Clones", "MX-200-010 Shaft.sldprt");
+            string copiedSub = Ws("Products", "Clones", "MX-200-020 Gearbox.sldasm");
+            string copiedRoot = Ws("Products", "Clones", "MX-200-000 Mixer.sldasm");
+            Assert.That(File.Exists(copiedShaft) && File.Exists(copiedSub) && File.Exists(copiedRoot), Is.True);
+            Assert.That(File.Exists(shaft.Path) && File.Exists(bearing.Path) && File.Exists(root.Path), Is.True,
+                "the originals stay untouched");
+            Assert.That(server.Find("Kosha/Products/Clones", bearing.FileName), Is.Null, "a reused part is not uploaded");
+
+            var shaftNumber = outcome.Copied.Single(x => x.SourceFileName == shaft.FileName).PartNumber;
+            var subNumber = outcome.Copied.Single(x => x.SourceFileName == sub.FileName).PartNumber;
+            var rootNumber = outcome.Copied.Single(x => x.SourceFileName == root.FileName).PartNumber;
+            Assert.That(host.Props[copiedShaft]["PartNo"], Is.EqualTo(shaftNumber));
+            Assert.That(host.Props[copiedShaft]["Number"], Is.EqualTo(shaftNumber));
+            Assert.That(host.Props[copiedShaft]["Description"], Is.EqualTo("SHAFT"));
+            Assert.That(host.Props[copiedShaft]["Project"], Is.EqualTo("PRJ-26-020"));
+            Assert.That(host.Props[copiedSub]["PartNo"], Is.EqualTo(subNumber));
+            Assert.That(host.Props[copiedRoot]["PartNo"], Is.EqualTo(rootNumber));
+
+            Assert.That(host.CopyCalls.Select(c => c.SourcePath), Is.EqualTo(new[] { shaft.Path, sub.Path, root.Path }),
+                "children are copied before their parent");
+            var subMap = host.CopyCalls.Single(c => c.SourcePath == sub.Path).ChildReferenceMap;
+            Assert.That(subMap[shaft.Path], Is.EqualTo(copiedShaft));
+            Assert.That(subMap.ContainsKey(bearing.Path), Is.False, "a reused part keeps its original reference");
+            var rootMap = host.CopyCalls.Single(c => c.SourcePath == root.Path).ChildReferenceMap;
+            Assert.That(rootMap[shaft.Path], Is.EqualTo(copiedShaft));
+            Assert.That(rootMap[sub.Path], Is.EqualTo(copiedSub));
+            Assert.That(rootMap.ContainsKey(bearing.Path), Is.False);
+
+            var savedRoot = server.Find("Kosha/Products/Clones", "MX-200-000 Mixer.sldasm");
+            Assert.That(savedRoot, Is.Not.Null);
+            Assert.That(savedRoot.PartNumber, Is.EqualTo(rootNumber));
+            var structure = savedRoot.Structure;
+            Assert.That(structure.Count(), Is.EqualTo(3));
+            Assert.That((string)structure.First(l => (string)l["file"] == "MX-200-010 Shaft.sldprt")["part_number"],
+                Is.EqualTo(shaftNumber));
+            Assert.That((string)structure.First(l => (string)l["file"] == "MX-200-020 Gearbox.sldasm")["part_number"],
+                Is.EqualTo(subNumber));
+            Assert.That((string)structure.First(l => (string)l["file"] == "STD-BH-2208 Bearing.sldprt")["part_number"],
+                Is.EqualTo("STD-BH-2208"));
+            Assert.That(host.ActiveDocument.Path, Is.EqualTo(originalActive.Path), "the designer's document stays active");
+        }
+
+        [Test]
+        public async Task CopyTree_CopiesSiblingDrawingWithRemappedModelReference()
+        {
+            var part = host.Add(Ws("Products", "MX-210-010 Bracket.sldprt"), CadDocumentKind.Part, "part-bytes",
+                new Dictionary<string, string> { ["Number"] = "MX-210-010", ["Description"] = "BRACKET" });
+            var drawing = host.Add(Ws("Products", "MX-210-010 Bracket.SLDDRW"), CadDocumentKind.Drawing, "drawing-bytes");
+
+            var outcome = await session.CopyTreeAsync(part, new CopyTreeOptions
+            {
+                TargetKoshaFolder = "Kosha/Products/Clones",
+                PartNumberPrefix = "CL-210-",
+            });
+
+            Assert.That(outcome.Errors, Is.Empty, outcome.Summary());
+            string copiedPart = Ws("Products", "Clones", "MX-210-010 Bracket.sldprt");
+            string copiedDrawing = Ws("Products", "Clones", "MX-210-010 Bracket.SLDDRW");
+            Assert.That(File.Exists(copiedDrawing), Is.True);
+            Assert.That(outcome.Copied.Select(x => x.SourceFileName),
+                Is.EqualTo(new[] { "MX-210-010 Bracket.sldprt", "MX-210-010 Bracket.SLDDRW" }));
+
+            var drawingCall = host.CopyCalls.Single(c => c.SourcePath == drawing.Path);
+            Assert.That(drawingCall.TargetPath, Is.EqualTo(copiedDrawing));
+            Assert.That(drawingCall.ChildReferenceMap[part.Path], Is.EqualTo(copiedPart),
+                "the drawing's model reference follows the clone");
+
+            var saved = server.Find("Kosha/Products/Clones", "MX-210-010 Bracket.SLDDRW");
+            Assert.That(saved, Is.Not.Null);
+            Assert.That(saved.PartNumber, Is.EqualTo(host.Props[copiedPart]["PartNo"]));
+            Assert.That(saved.DrawingPdf, Is.Not.Null);
+        }
+
+        [Test]
+        public async Task RenameOrMove_RelocatesOnServerMovesLocalFileAndUpdatesParentReferences()
+        {
+            var part = host.Add(Ws("Products", "MX-220-010 Pin.sldprt"), CadDocumentKind.Part, "pin",
+                new Dictionary<string, string> { ["PartNo"] = "MX-220-010", ["Description"] = "PIN" });
+            var parent = host.Add(Ws("Products", "MX-220-000 Frame.sldasm"), CadDocumentKind.Assembly, "frame");
+            host.References[parent.Path] = new List<CadDocument> { part };
+            await session.CheckInAsync(await session.DescribeAsync(part), "", "", "", false, false);
+            await session.CheckInAsync(await session.DescribeAsync(parent), "", "", "", false, false);
+            int parentId = server.Find("Kosha/Products", "MX-220-000 Frame.sldasm").Id;
+            server.RelocateWhereUsed.Add(new
+            {
+                id = parentId, filename = "MX-220-000 Frame.sldasm", folder = "Kosha/Products",
+            });
+
+            string oldPath = part.Path;
+            var outcome = await session.RenameOrMoveAsync(await session.DescribeAsync(part), "Kosha/Products/Frames",
+                "MX-220-010 Pin Rev B.sldprt", "mx-220-010b", "Customer asked for a new record");
+
+            Assert.That(server.Calls, Does.Contain("POST /api/addin/relocate"));
+            Assert.That(outcome.Ok, Is.True, outcome.Summary());
+            var saved = server.Find("Kosha/Products/Frames", "MX-220-010 Pin Rev B.sldprt");
+            Assert.That(saved, Is.Not.Null);
+            Assert.That(saved.PartNumber, Is.EqualTo("MX-220-010B"));
+
+            Assert.That(outcome.NewPath, Is.EqualTo(Ws("Products", "Frames", "MX-220-010 Pin Rev B.sldprt")));
+            Assert.That(File.Exists(outcome.NewPath), Is.True);
+            Assert.That(File.Exists(oldPath), Is.False, "the old local file is gone, not duplicated");
+            Assert.That(host.Props[outcome.NewPath]["PartNo"], Is.EqualTo("MX-220-010B"));
+
+            Assert.That(host.ReplaceCalls.Count, Is.EqualTo(1));
+            Assert.That(host.ReplaceCalls[0].ParentPath, Is.EqualTo(parent.Path));
+            Assert.That(host.ReplaceCalls[0].OldChildPath, Is.EqualTo(oldPath));
+            Assert.That(host.ReplaceCalls[0].NewChildPath, Is.EqualTo(outcome.NewPath));
+            Assert.That(outcome.UpdatedReferences, Does.Contain("MX-220-000 Frame.sldasm"));
+        }
     }
 
     public class SettingsAndRulesTests

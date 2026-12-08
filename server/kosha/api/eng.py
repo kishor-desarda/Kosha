@@ -737,6 +737,18 @@ def addin_checkout(req: Req):
     return lifecycle.doc_summary(lifecycle.checkout(req.user, d["id"]), lifecycle.user_names())
 
 
+@api("POST", "/api/addin/relocate", role="engineer")
+def addin_relocate(req: Req):
+    """Rename or move a checked-in file, optionally changing its part number. The answer names the parent
+    assemblies that use the part, so the CAD add-in can keep their references pointing at the file."""
+    try:
+        doc_id = int(req.b("document_id"))
+    except (TypeError, ValueError):
+        raise bad("document_id is required")
+    return lifecycle.relocate(req.user, doc_id, req.b("new_folder") or "", req.b("new_filename") or "",
+                              req.b("new_part_number") or "", req.b("reason") or "")
+
+
 @api("POST", "/api/addin/checkin", role="engineer")
 def addin_checkin(req: Req):
     """Check-in from a CAD add-in: file + properties + preview + mesh + assembly structure."""

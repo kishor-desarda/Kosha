@@ -10,7 +10,7 @@ using SolidWorks.Interop.swconst;
 namespace Kosha.SolidWorks
 {
     /// <summary>SolidWorks answers for the shared CAD core. Called on SolidWorks' main thread only.</summary>
-    public sealed class SolidWorksHost : ICadHost, ICadHostWorkspace, ICadHostPdf
+    public sealed class SolidWorksHost : ICadHost, ICadHostWorkspace, ICadHostPdf, ICadHostReferences
     {
         readonly ISldWorks app;
 
@@ -212,6 +212,78 @@ namespace Kosha.SolidWorks
                     (int)swSaveAsOptions_e.swSaveAsOptions_Silent, null, ref errors, ref warnings);
             }
             catch (Exception) { return false; }
+        }
+
+        /// <summary>
+        /// Copies a single document to <paramref name="targetPath"/> and remaps its internal child references via
+        /// <see cref="ISldWorks.ReplaceReferencedDocument"/> without touching or overwriting the already-copied children.
+        /// Works even while the source document remains open in SolidWorks because <paramref name="targetPath"/> is closed.
+        /// </summary>
+        public bool CopyDocument(string sourcePath, string targetPath, IDictionary<string, string> childReferenceMap)
+        {
+            if (string.IsNullOrEmpty(sourcePath) || string.IsNullOrEmpty(targetPath) || !File.Exists(sourcePath)) return false;
+            try
+            {
+                string dir = Path.GetDirectoryName(targetPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                if (File.Exists(targetPath))
+                    File.SetAttributes(targetPath, File.GetAttributes(targetPath) & ~FileAttributes.ReadOnly);
+                File.Copy(sourcePath, targetPath, overwrite: true);
+                File.SetAttributes(targetPath, File.GetAttributes(targetPath) & ~FileAttributes.ReadOnly);
+                if (childReferenceMap != null)
+                {
+                    foreach (var pair in childReferenceMap)
+                    {
+                        if (string.IsNullOrEmpty(pair.Key) || string.IsNullOrEmpty(pair.Value)) continue;
+                        if (string.Equals(pair.Key, pair.Value, StringComparison.OrdinalIgnoreCase)) continue;
+                        app.ReplaceReferencedDocument(targetPath, pair.Key, pair.Value);
+                    }
+                }
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
+        /// <summary>
+        /// Repoints an assembly or drawing at a renamed or moved child. SolidWorks replaces the reference only in a
+        /// closed document, so an open parent is closed and opened again around the call.
+        /// </summary>
+        public bool ReplaceReference(string parentPath, string oldChildPath, string newChildPath)
+        {
+            if (string.IsNullOrEmpty(parentPath) || string.IsNullOrEmpty(oldChildPath) ||
+                string.IsNullOrEmpty(newChildPath) || !File.Exists(parentPath)) return false;
+            ModelDoc2 openDocument = null;
+            string openTitle = null;
+            try
+            {
+                openDocument = app.GetOpenDocumentByName(parentPath) as ModelDoc2;
+                if (openDocument != null)
+                {
+                    openTitle = openDocument.GetTitle();
+                    app.CloseDoc(openTitle);
+                }
+                bool replaced = app.ReplaceReferencedDocument(parentPath, oldChildPath, newChildPath);
+                if (openDocument != null) Reopen(parentPath);
+                return replaced;
+            }
+            catch (Exception)
+            {
+                if (openDocument != null)
+                {
+                    try { Reopen(parentPath); } catch (Exception) { }
+                }
+                return false;
+            }
+        }
+
+        void Reopen(string path)
+        {
+            int errors = 0, warnings = 0;
+            int type = Path.GetExtension(path).Equals(".sldasm", StringComparison.OrdinalIgnoreCase)
+                ? (int)swDocumentTypes_e.swDocASSEMBLY
+                : Path.GetExtension(path).Equals(".slddrw", StringComparison.OrdinalIgnoreCase)
+                    ? (int)swDocumentTypes_e.swDocDRAWING : (int)swDocumentTypes_e.swDocPART;
+            app.OpenDoc6(path, type, (int)swOpenDocOptions_e.swOpenDocOptions_Silent, "", ref errors, ref warnings);
         }
 
         public byte[] ExportPreviewPng(CadDocument doc) => ExportCopy(doc, ".png");

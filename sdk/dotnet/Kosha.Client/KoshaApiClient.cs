@@ -117,6 +117,13 @@ namespace Kosha.Client
         public Task<DocStatus> CheckOutAsync(string folder, string fileName, CancellationToken ct = default) =>
             PostAsync<DocStatus>("/api/addin/checkout", new { folder, filename = fileName }, ct);
 
+        /// <summary>
+        /// Renames and/or moves a checked-in file and (optionally) gives it another part number. Kosha answers with
+        /// the parent assemblies that use the part; the CAD add-in updates their references from them.
+        /// </summary>
+        public Task<RelocateResponse> RelocateAsync(RelocateRequest request, CancellationToken ct = default) =>
+            PostAsync<RelocateResponse>("/api/addin/relocate", request, ct);
+
         public Task<DocStatus> UndoCheckOutAsync(int documentId, CancellationToken ct = default) =>
             PostAsync<DocStatus>("/api/documents/" + documentId + "/undo-checkout", new { }, ct);
 

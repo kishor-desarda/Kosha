@@ -15,12 +15,28 @@ using Newtonsoft.Json.Linq;
 namespace Kosha.CadCore.Tests
 {
     /// <summary>A CAD program in memory: documents are real files in a temporary workspace.</summary>
-    public sealed class FakeCadHost : ICadHost, ICadHostWorkspace, ICadHostPdf
+    public sealed class FakeCadHost : ICadHost, ICadHostWorkspace, ICadHostPdf, ICadHostReferences
     {
+        public sealed class CopyCall
+        {
+            public string SourcePath;
+            public string TargetPath;
+            public Dictionary<string, string> ChildReferenceMap;
+        }
+
+        public sealed class ReplaceCall
+        {
+            public string ParentPath;
+            public string OldChildPath;
+            public string NewChildPath;
+        }
+
         public readonly Dictionary<string, Dictionary<string, string>> Props = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
         public readonly Dictionary<string, List<CadDocument>> References = new Dictionary<string, List<CadDocument>>(StringComparer.OrdinalIgnoreCase);
         public readonly HashSet<string> Unsaved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public readonly List<string> Log = new List<string>();
+        public readonly List<CopyCall> CopyCalls = new List<CopyCall>();
+        public readonly List<ReplaceCall> ReplaceCalls = new List<ReplaceCall>();
         public CadDocument Active { get; set; }
 
         public string ProgramName => "FakeCAD 1.0";
@@ -105,6 +121,50 @@ namespace Kosha.CadCore.Tests
             Log.Add("insert " + Path.GetFileName(path));
             return true;
         }
+
+        /// <summary>Copies the file and its properties; references follow the copy with the given remapping.</summary>
+        public bool CopyDocument(string sourcePath, string targetPath, IDictionary<string, string> childReferenceMap)
+        {
+            var map = childReferenceMap == null
+                ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, string>(childReferenceMap, StringComparer.OrdinalIgnoreCase);
+            CopyCalls.Add(new CopyCall { SourcePath = sourcePath, TargetPath = targetPath, ChildReferenceMap = map });
+            Log.Add("copy " + Path.GetFileName(targetPath));
+            if (string.IsNullOrEmpty(sourcePath) || string.IsNullOrEmpty(targetPath) || !File.Exists(sourcePath)) return false;
+            string dir = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.Copy(sourcePath, targetPath, true);
+            if (Props.TryGetValue(sourcePath, out var props))
+                Props[targetPath] = new Dictionary<string, string>(props);
+            if (References.TryGetValue(sourcePath, out var refs))
+            {
+                var copied = new List<CadDocument>();
+                foreach (var r in refs)
+                {
+                    string path = map.TryGetValue(r.Path, out var replacement) ? replacement : r.Path;
+                    copied.Add(new CadDocument(path, Path.GetFileName(path), r.Kind, null));
+                }
+                References[targetPath] = copied;
+            }
+            return true;
+        }
+
+        /// <summary>Repoints the parent's in-memory reference, so a later structure read shows the new child.</summary>
+        public bool ReplaceReference(string parentPath, string oldChildPath, string newChildPath)
+        {
+            ReplaceCalls.Add(new ReplaceCall { ParentPath = parentPath, OldChildPath = oldChildPath, NewChildPath = newChildPath });
+            Log.Add("replace " + Path.GetFileName(oldChildPath) + " -> " + Path.GetFileName(newChildPath) +
+                    " in " + Path.GetFileName(parentPath));
+            if (References.TryGetValue(parentPath, out var refs))
+            {
+                for (int i = 0; i < refs.Count; i++)
+                {
+                    if (!string.Equals(refs[i].Path, oldChildPath, StringComparison.OrdinalIgnoreCase)) continue;
+                    refs[i] = new CadDocument(newChildPath, Path.GetFileName(newChildPath), refs[i].Kind, null);
+                }
+            }
+            return true;
+        }
     }
 
     public sealed class YesPrompts : IUserPrompts
@@ -119,7 +179,7 @@ namespace Kosha.CadCore.Tests
     {
         public sealed class Doc
         {
-            public int Id; public string Folder; public string FileName; public string Revision = "A"; public int Version = 1;
+            public int Id; public string Folder; public string FileName; public string PartNumber = ""; public string Revision = "A"; public int Version = 1;
             public int? CheckedOutBy; public byte[] Content; public string State = "in_work"; public JObject Props; public JToken Structure;
             public byte[] DrawingPdf;
             public string Source;
@@ -130,6 +190,8 @@ namespace Kosha.CadCore.Tests
         /// <summary>Values the server asks the add-in to write back into every file, like the real property map.</summary>
         public readonly Dictionary<string, string> ServerWriteback = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public readonly List<string> NumberPrefixes = new List<string>();
+        /// <summary>What the relocate endpoint reports as the parent assemblies of the moved part.</summary>
+        public readonly List<object> RelocateWhereUsed = new List<object>();
         public int UserId = 7;
         public bool Offline;
         int nextNumber = 1;
@@ -169,7 +231,8 @@ namespace Kosha.CadCore.Tests
 
         JObject Summary(Doc d) => JObject.FromObject(new
         {
-            exists = true, id = d.Id, folder_id = FolderId(d.Folder), filename = d.FileName, revision = d.Revision, version = d.Version, state = d.State,
+            exists = true, id = d.Id, folder_id = FolderId(d.Folder), filename = d.FileName, part_number = d.PartNumber,
+            revision = d.Revision, version = d.Version, state = d.State,
             state_label = d.State == "released" ? "Released" : "In work", checked_out_by = d.CheckedOutBy,
             checked_out_name = d.CheckedOutBy == null ? null : d.CheckedOutBy == UserId ? "Asha Menon" : "Daniel Okafor",
             latest_sha = Sha(d.Content),
@@ -212,6 +275,33 @@ namespace Kosha.CadCore.Tests
                     doc.CheckedOutBy = UserId;
                     return Json(Summary(doc));
                 }
+                case "/api/addin/relocate":
+                {
+                    var b = JObject.Parse(await req.Content.ReadAsStringAsync());
+                    var doc = Docs.FirstOrDefault(x => x.Id == (int)b["document_id"]);
+                    if (doc == null) return Json(new { error = "File not found", code = "not_found" }, HttpStatusCode.NotFound);
+                    if (doc.CheckedOutBy != null && doc.CheckedOutBy != UserId)
+                        return Json(new { error = "Checked out by someone else.", code = "checked_out_by_other" }, HttpStatusCode.Conflict);
+                    if (doc.State != "in_work")
+                        return Json(new { error = "Not in work.", code = "not_in_work" }, HttpStatusCode.Conflict);
+                    string folder = (string)b["new_folder"];
+                    if (!string.IsNullOrWhiteSpace(folder))
+                    {
+                        folder = folder.Replace('\\', '/').Trim('/');
+                        if (!folder.StartsWith("Kosha", StringComparison.OrdinalIgnoreCase)) folder = "Kosha/" + folder;
+                        doc.Folder = folder;
+                    }
+                    string name = (string)b["new_filename"];
+                    if (!string.IsNullOrWhiteSpace(name)) doc.FileName = Path.GetFileName(name);
+                    string partNumber = (string)b["new_part_number"];
+                    if (!string.IsNullOrWhiteSpace(partNumber)) doc.PartNumber = partNumber.Trim().ToUpperInvariant();
+                    return Json(new
+                    {
+                        id = doc.Id, folder = doc.Folder, folder_id = FolderId(doc.Folder), filename = doc.FileName,
+                        part_number = doc.PartNumber, revision = doc.Revision, state = doc.State, version = doc.Version,
+                        where_used = RelocateWhereUsed,
+                    });
+                }
                 case "/api/addin/checkin":
                 {
                     var form = await ReadForm(req);
@@ -228,6 +318,7 @@ namespace Kosha.CadCore.Tests
                     else if (!unchanged) doc.Version++;
                     doc.Content = form["file"].Bytes;
                     doc.Props = props;
+                    if (props["part_number"] != null) doc.PartNumber = (string)props["part_number"];
                     doc.Source = form["source"].Text;
                     doc.Structure = form.ContainsKey("structure") ? JToken.Parse(form["structure"].Text) : null;
                     doc.DrawingPdf = form.ContainsKey("pdf") ? form["pdf"].Bytes : null;

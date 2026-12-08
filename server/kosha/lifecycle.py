@@ -538,6 +538,86 @@ def revise(user: dict, doc_id: int, comment: str = "", co_id: int | None = None,
     return doc_or_404(doc_id)
 
 
+def _document_path(d: dict) -> str:
+    return "/".join(f["name"] for f in folder_path(d["folder_id"])) + "/" + d["filename"]
+
+
+def _where_used_assemblies(item_ids: set[int], exclude_doc_id: int) -> list[dict]:
+    """Parent assembly documents whose BOM uses one of these parts, so a CAD add-in can update their references."""
+    if not item_ids:
+        return []
+    marks = ",".join("?" for _ in item_ids)
+    rows = db.rows(
+        "SELECT DISTINCT d.id, d.filename, d.folder_id FROM bom_lines bl "
+        "JOIN boms b ON b.id = bl.bom_id "
+        "JOIN documents d ON d.item_id = b.item_id AND d.deleted = 0 AND d.doc_type = 'assembly' "
+        f"WHERE bl.child_item_id IN ({marks}) AND d.id != ?" + access.scope().documents("d") +
+        " ORDER BY d.id", [*item_ids, exclude_doc_id])
+    return [{"id": r["id"], "filename": r["filename"],
+             "folder": "/".join(f["name"] for f in folder_path(r["folder_id"]))} for r in rows]
+
+
+def relocate(user: dict, doc_id: int, new_folder: str = "", new_filename: str = "",
+             new_part_number: str = "", reason: str = "") -> dict:
+    """Rename and/or move a file, optionally changing its part number. The file keeps its item unless the new
+    number already belongs to another part or the old part is shared with other files. Returns the file summary
+    plus the parent assemblies whose references the CAD add-in has to update."""
+    filename = clean_filename(new_filename) if str(new_filename or "").strip() else ""
+    if filename:
+        from .filesafety import refuse_blocked
+        refuse_blocked(filename)
+    part_number = str(new_part_number or "").strip().upper()
+    with db.tx():
+        d = doc_or_404(doc_id)
+        if d["checked_out_by"] and d["checked_out_by"] != user["id"]:
+            who = db.scalar("SELECT full_name FROM users WHERE id = ?", (d["checked_out_by"],))
+            raise conflict(f"{d['filename']} is checked out by {who}.", "checked_out_by_other")
+        if d["state"] != "in_work":
+            raise conflict(f"{d['filename']} is {STATE_LABEL[d['state']].lower()} at revision {d['revision']}. "
+                           "Only files in In work can be renamed or moved.", "not_in_work")
+        folder_id = ensure_folder_path(new_folder, user["id"]) if str(new_folder or "").strip() else d["folder_id"]
+        target_name = filename or d["filename"]
+        if db.one("SELECT id FROM documents WHERE folder_id = ? AND filename = ? COLLATE NOCASE AND deleted = 0 "
+                  "AND id != ?", (folder_id, target_name, doc_id)):
+            raise conflict(f"{target_name} already exists in that folder. Choose another name or folder.",
+                           "already_exists")
+        old_path = _document_path(d)
+        upd = {"folder_id": folder_id, "filename": target_name, "ext": cadproc.ext_of(target_name),
+               "doc_type": cadproc.doc_type(target_name), "updated_at": db.now()}
+        old_item_id = new_item_id = d["item_id"]
+        if part_number and part_number != (d["part_number"] or "").strip().upper():
+            upd["part_number"] = part_number
+            existing = db.one("SELECT id FROM items WHERE part_number = ? COLLATE NOCASE", (part_number,))
+            if existing:
+                new_item_id = existing["id"]
+            elif old_item_id:
+                shared = db.scalar("SELECT COUNT(*) FROM documents WHERE item_id = ? AND id != ? AND deleted = 0",
+                                   (old_item_id, doc_id))
+                if shared:      # the old part keeps its number for the other files; this file gets a new part
+                    from . import boms
+                    item = db.one("SELECT * FROM items WHERE id = ?", (old_item_id,)) or {}
+                    new_item_id = boms.ensure_item(part_number, d["description"] or item.get("description") or "",
+                                                   user["id"], item.get("uom") or "", item.get("material") or "",
+                                                   item.get("make_buy") or None)
+                else:
+                    db.update("items", old_item_id, {"part_number": part_number, "updated_at": db.now()})
+            else:
+                from . import boms
+                new_item_id = boms.ensure_item(part_number, d["description"] or "", user["id"])
+            upd["item_id"] = new_item_id
+        db.update("documents", doc_id, upd)
+        moved = db.one("SELECT * FROM documents WHERE id = ?", (doc_id,))
+        new_path = _document_path(moved)
+        note = f" ({reason.strip()[:500]})" if str(reason or "").strip() else ""
+        db.audit(user["id"], "relocate", "document", doc_id, f"{old_path} -> {new_path}{note}")
+        out = doc_summary(moved, user_names())
+        out["folder"] = "/".join(f["name"] for f in folder_path(folder_id))
+        # the parents whose BOM still points at the part this file belonged to: they are the assemblies whose
+        # CAD reference to the file has to be repointed
+        out["where_used"] = _where_used_assemblies({old_item_id} if old_item_id else set(), doc_id)
+    return out
+
+
 def delete(user: dict, doc_id: int, is_approver: bool) -> None:
     with db.tx():
         d = doc_or_404(doc_id)

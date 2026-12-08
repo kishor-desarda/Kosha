@@ -2,7 +2,7 @@
 // Kosha CAD Task Pane (#/addin): a compact copy of Kosha for the WebView2 pane inside SolidWorks.
 // The pane talks to the CAD program only through window.koshaHost; in a normal browser every CAD action is
 // replaced by a short explanation and the Explorer and Search keep working.
-import { S, h, mount, icon, get, post, tabs, toast, typeChip, stateChip, STATE_LABEL, can, prompt, debounce } from './core.js';
+import { S, h, mount, icon, get, post, tabs, toast, typeChip, stateChip, STATE_LABEL, can, prompt, dialog, debounce } from './core.js';
 
 const TABS = [['active', 'Active'], ['assembly', 'Assembly'], ['browse', 'Browse'], ['search', 'Search']];
 const TAB_KEYS = new Set(TABS.map(([key]) => key));
@@ -128,7 +128,7 @@ async function callHost(method, args) {
   if (!A || !A.host) throw new Error('The CAD add-in is not connected. Open Kosha inside the CAD Task Pane.');
   const result = await A.host.call(method, args || {});
   if (result && typeof result === 'object' && result.ok === false) {
-    throw new Error(str(result.error || result.message) || 'The CAD add-in reported a problem.');
+    throw new Error(str(result.error || result.message || result.summary) || 'The CAD add-in reported a problem.');
   }
   return result;
 }
@@ -613,12 +613,23 @@ function renderActiveTab() {
       overrideFolder: select.value,
     }, { ok: 'Checked in to Kosha.', after: () => Promise.allSettled([refreshActive(), refreshCurrentFolder()]) }) },
   icon('checkin', 15), 'Check in here');
+  const renameProblem = (!state.documentId
+    ? 'Check the file in first: only a file in Kosha can be renamed or moved.'
+    : state.state && state.state !== 'in_work'
+      ? `Only files In work can be renamed or moved. This file is ${STATE_LABEL[state.state] || state.state}.`
+      : state.checkedOutBy && !state.checkedOut
+        ? `This file is checked out by ${state.checkedOutBy}. Undo that check-out first.`
+        : '');
+  const renameButton = h('button', { class: 'btn sm', disabled: Boolean(renameProblem),
+    title: renameProblem || 'Rename the file, move it to another Kosha folder or change its part number. Parent assemblies keep their references.',
+    onclick: () => renameMoveDialog() },
+  icon('edit', 15), 'Rename / Move');
   wrap.appendChild(h('div', { class: 'cad-section' },
     h('h3', null, icon('folderPlus', 15), 'Kosha folder'),
     h('div', { class: 'cad-note' },
       'Choose Products/…, Projects/…/MEC or another Kosha folder to save or check in directly.'),
     select,
-    h('div', { class: 'cad-btns' }, saveButton, directCheckinButton)));
+    h('div', { class: 'cad-btns' }, saveButton, directCheckinButton, renameButton)));
 
   const docLink = state.documentId ? h('a', { class: 'btn sm ghost', href: `#/doc/${state.documentId}` },
     icon('external', 15), 'Open in Kosha') : null;
@@ -783,6 +794,59 @@ async function nextNumber(button, target, prefix) {
   }
 }
 
+function renameMoveDialog() {
+  if (!A || !A.host) { toast('The CAD add-in is not connected.', 'err'); return; }
+  const state = A.state;
+  if (!state || !state.documentId) { toast('Check the file in first: only a file in Kosha can be renamed or moved.', 'err'); return; }
+  const currentFolder = suggestFolder(state) || state.koshaFolder || '';
+  const folderChoice = { value: currentFolder };
+  const nameInput = h('input', { class: 'input', value: state.filename || '', 'aria-label': 'New file name' });
+  const folderPicker = folderSelect(currentFolder, value => { folderChoice.value = value; });
+  const partInput = h('input', { class: 'input', value: state.partNumber || '', 'aria-label': 'New part number' });
+  const reasonInput = h('input', { class: 'input', placeholder: 'Why is it renamed or moved? (optional)',
+    'aria-label': 'Reason for the rename or move' });
+  dialog({
+    title: 'Rename or move',
+    body: h('div', { class: 'cad-tab' },
+      h('div', { class: 'cad-note' },
+        'Kosha keeps the part and its history. Parent assemblies in your workspace have their references ' +
+        'updated, so they keep opening the renamed file.'),
+      h('div', { class: 'field' }, h('label', null, 'New file name'), nameInput),
+      h('div', { class: 'field' }, h('label', null, 'Kosha folder'), folderPicker,
+        h('span', { class: 'hint' }, 'Choose another folder to move the file; keep the current one to rename it only.')),
+      h('div', { class: 'field' }, h('label', null, 'Part number'), partInput,
+        h('span', { class: 'hint' }, 'Change it only when the part really gets a new number.')),
+      h('div', { class: 'field' }, h('label', null, 'Reason'), reasonInput)),
+    actions: [
+      { label: 'Cancel' },
+      { label: 'Rename / Move', primary: true, onClick: async () => {
+        const nextName = nameInput.value.trim();
+        const nextPart = partInput.value.trim();
+        if (!nextName) { toast('Enter a file name.', 'err'); return false; }
+        if (nextName === state.filename && nextPart === (state.partNumber || '') &&
+            (!folderChoice.value || folderChoice.value === currentFolder)) {
+          toast('Nothing would change: edit the name, the folder or the part number first.', 'err');
+          return false;
+        }
+        const result = await callHost('renameOrMove', {
+          koshaFolder: folderChoice.value || '',
+          fileName: nextName,
+          partNumber: nextPart,
+          reason: reasonInput.value.trim(),
+        });
+        const failed = result && result.ok === false;
+        toast(summarize(result, 'The file was renamed or moved.'), failed ? 'err' : 'ok');
+        A.assembly.loaded = false;
+        A.checkout.partNumber = '';
+        A.checkout.description = '';
+        A.folderChoice = '';
+        await Promise.allSettled([loadFolders(), refreshActive(), refreshCurrentFolder()]);
+        return true;
+      } },
+    ],
+  });
+}
+
 // ------------------------------------------------------------------ tab 2: assembly
 
 function selectedPaths() {
@@ -899,17 +963,178 @@ function renderAssemblyTab() {
     h('div', { class: 'cad-actions' }, pdmButtons)));
   updatePdmState();
 
+  const copySection = copyTreeSection();
+  if (copySection) wrap.appendChild(copySection);
   wrap.appendChild(bulkSection());
 }
 
-function bulkFolders() {
-  const project = (A.projects || []).find(entry => String(entry.id) === String(A.bulk.projectId));
+function copyTreeSection() {
+  if (!A.host || !A.assembly.nodes.length) return null;
+  if (A.projects === null && !A.projectsLoading) loadProjects();
+  let refreshRun = () => {};
+  const folderSlot = h('div', { class: 'cad-field-row' });
+  const paintFolders = () => {
+    const available = foldersForProject(A.copyTree.projectId).filter(folder => folder.displayPath);
+    const known = available.some(folder => folder.displayPath === A.copyTree.targetKoshaFolder);
+    const picker = h('select', { class: 'input', 'aria-label': 'Copy tree target Kosha folder',
+      onchange: event => { A.copyTree.targetKoshaFolder = event.target.value; refreshRun(); } },
+    h('option', { value: '' }, available.length ? 'Choose the target Kosha folder…' : 'No Kosha folders available'),
+    !known && A.copyTree.targetKoshaFolder
+      ? h('option', { value: A.copyTree.targetKoshaFolder, selected: true }, A.copyTree.targetKoshaFolder) : null,
+    ...available.map(folder => h('option', { value: folder.displayPath,
+      selected: folder.displayPath === A.copyTree.targetKoshaFolder }, folder.displayPath)));
+    mount(folderSlot, h('label', null, 'Clone into Kosha folder'), picker);
+  };
+  paintFolders();
+
+  const projects = A.projects || [];
+  const projectSelect = h('select', { class: 'input', 'aria-label': 'Project of the clone', onchange: event => {
+    const project = projects.find(entry => String(entry.id) === String(event.target.value));
+    A.copyTree.projectId = project ? project.id : null;
+    A.copyTree.projectCode = project ? project.code : '';
+    const available = foldersForProject(A.copyTree.projectId);
+    const root = project ? folderPath(project.folder_id) : '';
+    const suggested = available.find(folder => /(^|\/)MEC$/i.test(folder.displayPath)) ||
+      available.find(folder => folder.displayPath === root) || available[0];
+    if (suggested && suggested.displayPath) A.copyTree.targetKoshaFolder = suggested.displayPath;
+    paintFolders();
+    refreshRun();
+  } },
+  h('option', { value: '' }, 'No project (optional)'),
+  ...projects.map(project => h('option', { value: String(project.id),
+    selected: String(project.id) === String(A.copyTree.projectId) },
+  `${project.code}${project.name ? ' — ' + project.name : ''}`)));
+
+  const prefix = h('input', { class: 'input', value: A.copyTree.prefix || '',
+    placeholder: 'Part number prefix, e.g. CL-100-', 'aria-label': 'Part number prefix for the clone',
+    oninput: event => { A.copyTree.prefix = event.target.value; refreshRun(); } });
+  const drawings = h('input', { type: 'checkbox', checked: A.copyTree.includeDrawings !== false,
+    onchange: event => { A.copyTree.includeDrawings = event.target.checked; } });
+  const keep = h('input', { type: 'checkbox', checked: A.copyTree.keepCheckedOut,
+    onchange: event => { A.copyTree.keepCheckedOut = event.target.checked; } });
+  const rows = A.assembly.nodes.map(node => {
+    const key = nodeKey(node);
+    const current = A.copyTree.actions[key] || 'Copy';
+    const action = h('select', { class: 'input', 'aria-label': `Copy action for ${node.filename}`,
+      onchange: event => { A.copyTree.actions[key] = event.target.value; refreshRun(); } },
+    h('option', { value: 'Copy', selected: current === 'Copy' }, 'Copy (new part number)'),
+    h('option', { value: 'Reuse', selected: current === 'Reuse' }, 'Reuse the existing file'));
+    return h('div', { class: 'cad-node', style: { paddingLeft: `${8 + Math.min(node.depth || 0, 8) * 10}px` } },
+      h('div', { class: 'cad-node-main' },
+        h('div', { class: 'cad-node-title' },
+          h('span', { class: 'cad-node-file' }, node.filename),
+          h('span', { class: 'chip cad-kind' }, node.kind)),
+        h('div', { class: 'cad-pn-row' }, h('span', null, 'Action'), action)));
+  });
+  const run = h('button', { class: 'btn primary', onclick: () => copyTree(run) },
+    icon('layers', 15), A.copyTree.running ? 'Copying…' : 'Copy tree & upload clone');
+  refreshRun = () => {
+    const reasons = [];
+    if (!A.assembly.nodes.length) reasons.push('open an assembly in CAD first');
+    if (!A.copyTree.targetKoshaFolder) reasons.push('choose the target Kosha folder');
+    if (!str(A.copyTree.prefix).trim()) reasons.push('enter a part number prefix');
+    run.disabled = reasons.length > 0 || A.copyTree.running;
+    run.title = reasons.length ? `To copy the tree, ${reasons.join(' and ')}.` : '';
+  };
+  refreshRun();
+
+  return h('details', { class: 'cad-props cad-copytree' },
+    h('summary', null, h('span', null, icon('layers', 15), ' Copy Tree (clone assembly)'),
+      h('span', { class: 'muted small' }, 'new part numbers, references kept')),
+    h('div', { class: 'cad-props-body' },
+      h('div', { class: 'cad-note' },
+        'Kosha copies every file with a new part number and remaps the references inside the copies, so the clone ' +
+        'opens without pointing back at the original. Mark standard parts Reuse to keep using the existing file.'),
+      folderSlot,
+      h('div', { class: 'cad-field-row' }, h('label', null, 'Project (links the clone)'), projectSelect),
+      h('div', { class: 'cad-field-row' }, h('label', null, 'Part number prefix'), prefix),
+      h('label', { class: 'check' }, drawings, 'Also copy matching 2D drawings (.SLDDRW)'),
+      h('label', { class: 'check' }, keep, 'Keep the cloned root checked out'),
+      h('div', { class: 'cad-node-list' }, rows),
+      h('div', { class: 'cad-btns' }, run),
+      A.copyTree.result ? copyTreeResult(A.copyTree.result) : null));
+}
+
+function copyTreeResult(result) {
+  const copied = toList(result?.copied).map(entry => typeof entry === 'object' && entry
+    ? [entry.partNumber, entry.fileName].filter(Boolean).join(' · ')
+    : entry);
+  const reused = toList(result?.reused);
+  const skipped = toList(result?.skipped);
+  const errors = toList(result?.errors);
+  const failed = errors.length > 0 || result?.ok === false;
+  const listBlock = (title, entries) => {
+    if (!entries.length) return null;
+    return h('div', null, h('div', { class: 'cad-summary-k' }, `${title} (${entries.length})`),
+      h('ul', null, entries.slice(0, 50).map(entry => h('li', null, labelOf(entry))),
+        entries.length > 50 ? h('li', { class: 'muted' }, `… and ${entries.length - 50} more`) : null));
+  };
+  return h('div', { class: 'cad-summary' },
+    h('div', { class: `banner ${failed ? 'err' : 'ok'}` }, icon(failed ? 'warn' : 'check'),
+      h('div', null, summarize(result, failed ? 'The copy finished with problems.' : 'The tree was copied.'))),
+    listBlock('Copied files', copied),
+    listBlock('Reused', reused),
+    listBlock('Skipped', skipped),
+    listBlock('Errors', errors));
+}
+
+async function copyTree(button) {
+  if (!A || !A.host) { toast('The CAD add-in is not connected.', 'err'); return; }
+  if (!A.assembly.nodes.length) { toast('Open an assembly in CAD first.', 'err'); return; }
+  if (!A.copyTree.targetKoshaFolder) { toast('Choose the target Kosha folder first.', 'err'); return; }
+  if (!str(A.copyTree.prefix).trim()) { toast('Enter a part number prefix, e.g. CL-100-.', 'err'); return; }
+  const session = A;
+  const overrides = {};
+  for (const node of A.assembly.nodes) {
+    const action = A.copyTree.actions[nodeKey(node)] || 'Copy';
+    if (action === 'Reuse') overrides[node.path || node.filename] = { action };
+  }
+  const args = {
+    targetKoshaFolder: A.copyTree.targetKoshaFolder,
+    partNumberPrefix: str(A.copyTree.prefix).trim(),
+    projectCode: A.copyTree.projectCode || '',
+    comment: A.copyTree.comment || '',
+    includeDrawings: A.copyTree.includeDrawings !== false,
+    keepCheckedOut: Boolean(A.copyTree.keepCheckedOut),
+    overrides,
+  };
+  A.copyTree.running = true;
+  A.copyTree.result = null;
+  if (button) { button.disabled = true; button.textContent = 'Copying…'; }
+  try {
+    const result = await callHost('copyTree', args);
+    if (!alive(session)) return;
+    A.copyTree.result = result;
+    const failed = toList(result?.errors).length > 0 || result?.ok === false;
+    toast(summarize(result, 'The tree was copied.'), failed ? 'err' : 'ok');
+    A.assembly.loaded = false;
+    await Promise.allSettled([loadAssembly(), refreshActive({ noRender: true }), refreshCurrentFolder()]);
+    if (alive(session) && A.tab === 'assembly') renderAssemblyTab();
+  } catch (error) {
+    if (!alive(session)) return;
+    A.copyTree.result = { error: errText(error) };
+    toast(`Could not copy the tree: ${errText(error)}`, 'err');
+    if (A.tab === 'assembly') renderAssemblyTab();
+  } finally {
+    if (alive(session)) {
+      A.copyTree.running = false;
+      if (A.tab === 'assembly') renderAssemblyTab();
+    }
+  }
+}
+
+function foldersForProject(projectId) {
+  const project = (A.projects || []).find(entry => String(entry.id) === String(projectId));
   if (!project) return A.folders;
   const root = folderPath(project.folder_id);
   if (!root) return A.folders;
   const inside = A.folders.filter(folder => folder.displayPath === root ||
     folder.displayPath.startsWith(root + '/'));
   return inside.length ? inside : A.folders;
+}
+
+function bulkFolders() {
+  return foldersForProject(A.bulk.projectId);
 }
 
 function bulkSection() {
@@ -1764,6 +1989,10 @@ export async function renderAddin(container, _m, params, { setTitle } = {}) {
     bulk: {
       projectId: null, projectCode: '', targetKoshaFolder: '', prefix: '', autoNumberMissing: true,
       includeDrawings: true, moveIntoWorkspace: false, comment: '', keepCheckedOut: false, running: false, result: null,
+    },
+    copyTree: {
+      projectId: null, projectCode: '', targetKoshaFolder: '', prefix: '', comment: '',
+      includeDrawings: true, keepCheckedOut: false, running: false, result: null, actions: {},
     },
     projects: null,
     projectsLoading: false,

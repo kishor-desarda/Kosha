@@ -86,4 +86,41 @@ namespace Kosha.Client
         public string Configuration { get; set; } = "";
         public string Source { get; set; } = "cad-addin";
     }
+
+    /// <summary>Ask Kosha to rename or move a checked-in file, optionally changing its part number.</summary>
+    public sealed class RelocateRequest
+    {
+        [JsonProperty("document_id")] public int DocumentId { get; set; }
+        [JsonProperty("new_folder")] public string NewFolder { get; set; } = "";
+        [JsonProperty("new_filename")] public string NewFileName { get; set; } = "";
+        [JsonProperty("new_part_number")] public string NewPartNumber { get; set; } = "";
+        [JsonProperty("reason")] public string Reason { get; set; } = "";
+    }
+
+    /// <summary>A parent assembly whose BOM uses the relocated part.</summary>
+    public sealed class WhereUsedDocument
+    {
+        [JsonProperty("id")] public int Id { get; set; }
+        [JsonProperty("filename")] public string FileName { get; set; }
+        [JsonProperty("folder")] public string Folder { get; set; }
+    }
+
+    /// <summary>Kosha's answer after a rename or move, with the assemblies whose references the CAD program must update.</summary>
+    public sealed class RelocateResponse
+    {
+        [JsonProperty("id")] public int Id { get; set; }
+        [JsonProperty("folder_id")] public int FolderId { get; set; }
+        [JsonProperty("folder")] public string Folder { get; set; }
+        [JsonProperty("filename")] public string FileName { get; set; }
+        [JsonProperty("ext")] public string Ext { get; set; }
+        [JsonProperty("doc_type")] public string DocType { get; set; }
+        [JsonProperty("item_id")] public int? ItemId { get; set; }
+        [JsonProperty("part_number")] public string PartNumber { get; set; }
+        [JsonProperty("description")] public string Description { get; set; }
+        [JsonProperty("revision")] public string Revision { get; set; }
+        [JsonProperty("state")] public string State { get; set; }
+        [JsonProperty("state_label")] public string StateLabel { get; set; }
+        [JsonProperty("version")] public int Version { get; set; }
+        [JsonProperty("where_used")] public List<WhereUsedDocument> WhereUsed { get; set; } = new List<WhereUsedDocument>();
+    }
 }

@@ -158,6 +158,96 @@ namespace Kosha.CadCore
         }
     }
 
+    /// <summary>What to do with one file when an assembly tree is cloned.</summary>
+    public enum CopyTreeAction { Copy, Reuse, Replace }
+
+    /// <summary>A per-file choice for a clone; the default copies the file with a new part number.</summary>
+    public sealed class CopyTreeItemOverride
+    {
+        public CopyTreeAction Action { get; set; } = CopyTreeAction.Copy;
+        public string NewPartNumber { get; set; } = "";
+        public string NewFileName { get; set; } = "";
+        /// <summary>Kosha folder for this file alone; empty uses <see cref="CopyTreeOptions.TargetKoshaFolder"/>.</summary>
+        public string TargetFolder { get; set; } = "";
+        /// <summary>For <see cref="CopyTreeAction.Replace"/>: the existing local file the copy should reference.</summary>
+        public string ReplacePath { get; set; } = "";
+        public string Description { get; set; } = "";
+    }
+
+    /// <summary>How to clone an assembly and its children into Kosha with new part numbers.</summary>
+    public sealed class CopyTreeOptions
+    {
+        public string TargetKoshaFolder { get; set; } = "Kosha";
+        public string PartNumberPrefix { get; set; } = "";
+        public string ProjectCode { get; set; } = "";
+        public string Comment { get; set; } = "";
+        /// <summary>Also copy a matching 2D drawing beside each model, with its model reference remapped.</summary>
+        public bool CopySiblingDrawings { get; set; } = true;
+        public bool KeepCheckedOut { get; set; }
+        public Dictionary<string, CopyTreeItemOverride> Overrides { get; } =
+            new Dictionary<string, CopyTreeItemOverride>(StringComparer.OrdinalIgnoreCase);
+    }
+
+    public sealed class CopyTreeItem
+    {
+        public string SourcePath { get; set; } = "";
+        public string SourceFileName { get; set; } = "";
+        public string Path { get; set; } = "";
+        public string FileName { get; set; } = "";
+        public string Folder { get; set; } = "";
+        public string PartNumber { get; set; } = "";
+        public int DocId { get; set; }
+        public bool IsDrawing { get; set; }
+    }
+
+    public sealed class CopyTreeOutcome
+    {
+        public List<CopyTreeItem> Copied { get; } = new List<CopyTreeItem>();
+        public List<string> Reused { get; } = new List<string>();
+        public List<string> Skipped { get; } = new List<string>();
+        public List<string> Errors { get; } = new List<string>();
+        public bool Ok => Errors.Count == 0;
+
+        public string Summary()
+        {
+            var lines = new List<string>();
+            if (Copied.Count > 0)
+                lines.Add("Copied and checked in " + Copied.Count + " file(s): " +
+                          string.Join(", ", Copied.Select(x => x.FileName)));
+            if (Reused.Count > 0) lines.Add("Reused: " + string.Join(", ", Reused));
+            if (Skipped.Count > 0) lines.Add("Skipped: " + string.Join(", ", Skipped));
+            if (Errors.Count > 0) lines.Add("Errors: " + string.Join(", ", Errors));
+            return lines.Count == 0 ? "Nothing was copied." : string.Join(Environment.NewLine, lines);
+        }
+    }
+
+    public sealed class RenameOrMoveOutcome
+    {
+        public int DocumentId { get; set; }
+        public string OldPath { get; set; } = "";
+        public string NewPath { get; set; } = "";
+        public string FileName { get; set; } = "";
+        public string Folder { get; set; } = "";
+        public string PartNumber { get; set; } = "";
+        /// <summary>Parent assembly files whose references were repointed to the new file.</summary>
+        public List<string> UpdatedReferences { get; } = new List<string>();
+        public List<string> Skipped { get; } = new List<string>();
+        public List<string> Errors { get; } = new List<string>();
+        public bool Ok => Errors.Count == 0;
+
+        public string Summary()
+        {
+            var lines = new List<string>();
+            lines.Add(string.IsNullOrEmpty(FileName) ? "The file was renamed or moved."
+                : "Renamed or moved " + FileName + ".");
+            if (UpdatedReferences.Count > 0)
+                lines.Add("Updated the references in: " + string.Join(", ", UpdatedReferences));
+            if (Skipped.Count > 0) lines.Add("Skipped: " + string.Join(", ", Skipped));
+            if (Errors.Count > 0) lines.Add("Errors: " + string.Join(", ", Errors));
+            return string.Join(Environment.NewLine, lines);
+        }
+    }
+
     /// <summary>
     /// The shared CAD workflow. Call it from the CAD program's main (UI) thread: awaits resume on that
     /// thread, so every <see cref="ICadHost"/> call stays on it while network work runs in the background.
@@ -665,6 +755,409 @@ namespace Kosha.CadCore
             return outcome;
         }
 
+        // ---------------------------------------------------------------- clone tree
+        sealed class CopyPlanItem
+        {
+            public CadDocument Document;
+            public CopyTreeItemOverride Override;
+            public string Folder;
+            public string FileName;
+            public string TargetPath;
+            public bool IsRoot;
+        }
+
+        /// <summary>
+        /// Copies the open document and its children into a Kosha folder with new part numbers, deepest first, so
+        /// every copied assembly points at its copies rather than at the originals. A file can instead be marked
+        /// Reuse (keep the existing reference) or Replace (point at another existing local file).
+        /// </summary>
+        public async Task<CopyTreeOutcome> CopyTreeAsync(CadDocument doc, CopyTreeOptions opts)
+        {
+            var outcome = new CopyTreeOutcome();
+            if (doc == null) { outcome.Errors.Add("No document is open."); return outcome; }
+            opts = opts ?? new CopyTreeOptions();
+            string defaultFolder = NormalizeKoshaFolder(opts.TargetKoshaFolder);
+            var refHost = host as ICadHostReferences;
+            var tree = TreeDocuments(doc);
+            var plans = new List<CopyPlanItem>();
+            var replacements = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var targetPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // plan first, so a file name that would overwrite another file stops the copy before anything is written
+            foreach (var d in tree)
+            {
+                var over = FindCopyOverride(opts.Overrides, d.Path, d.FileName);
+                var action = over == null ? CopyTreeAction.Copy : over.Action;
+                if (action == CopyTreeAction.Reuse)
+                {
+                    outcome.Reused.Add(d.FileName);
+                    continue;
+                }
+                if (action == CopyTreeAction.Replace)
+                {
+                    string replacement = over == null ? "" : (over.ReplacePath ?? "").Trim();
+                    if (replacement.Length == 0 || !File.Exists(replacement))
+                    {
+                        outcome.Errors.Add(d.FileName + ": the replacement file" +
+                                           (replacement.Length > 0 ? " " + replacement : "") + " was not found.");
+                        continue;
+                    }
+                    replacements[d.Path] = replacement;
+                    continue;
+                }
+                string folder = over != null && !string.IsNullOrWhiteSpace(over.TargetFolder)
+                    ? NormalizeKoshaFolder(over.TargetFolder) : defaultFolder;
+                string fileName = over != null && !string.IsNullOrWhiteSpace(over.NewFileName)
+                    ? Path.GetFileName(over.NewFileName.Trim()) : d.FileName;
+                string targetPath = settings.LocalPathFor(folder, fileName);
+                if (string.IsNullOrEmpty(targetPath))
+                {
+                    outcome.Errors.Add(d.FileName + ": the workspace folder is not set.");
+                    continue;
+                }
+                if (PathsEqual(targetPath, d.Path))
+                {
+                    outcome.Errors.Add(d.FileName + ": the copy would overwrite the original. Choose another Kosha folder.");
+                    continue;
+                }
+                if (!targetPaths.Add(targetPath))
+                {
+                    outcome.Errors.Add(fileName + ": two files of the tree would be written to the same place.");
+                    continue;
+                }
+                if (File.Exists(targetPath))
+                {
+                    outcome.Errors.Add(fileName + ": a file already exists in " + folder + ". Choose another folder or name.");
+                    continue;
+                }
+                plans.Add(new CopyPlanItem
+                {
+                    Document = d, Override = over, Folder = folder, FileName = fileName,
+                    TargetPath = targetPath, IsRoot = SamePath(d, doc),
+                });
+            }
+
+            var copiedFrom = new Dictionary<string, string>(replacements, StringComparer.OrdinalIgnoreCase);
+            var seenDrawings = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var originalActive = host.ActiveDocument;
+            try
+            {
+                foreach (var plan in plans)
+                {
+                    if (!File.Exists(plan.Document.Path))
+                    {
+                        outcome.Errors.Add(plan.Document.FileName + " is no longer on disk.");
+                        continue;
+                    }
+                    string partNumber = plan.Override != null && !string.IsNullOrWhiteSpace(plan.Override.NewPartNumber)
+                        ? plan.Override.NewPartNumber.Trim().ToUpperInvariant() : "";
+                    if (partNumber.Length == 0)
+                    {
+                        try { partNumber = (await api.NextPartNumberAsync(opts.PartNumberPrefix ?? "") ?? "").Trim().ToUpperInvariant(); }
+                        catch (KoshaException ex) { outcome.Errors.Add(plan.Document.FileName + ": " + ex.Message); continue; }
+                    }
+                    if (partNumber.Length == 0)
+                    {
+                        outcome.Errors.Add(plan.Document.FileName + ": Kosha returned no part number.");
+                        continue;
+                    }
+                    var childMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var kv in copiedFrom)
+                        if (!PathsEqual(kv.Key, kv.Value)) childMap[kv.Key] = kv.Value;
+                    try
+                    {
+                        string dir = Path.GetDirectoryName(plan.TargetPath);
+                        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                        bool copied = refHost != null
+                            ? refHost.CopyDocument(plan.Document.Path, plan.TargetPath, childMap)
+                            : CopyFile(plan.Document.Path, plan.TargetPath);
+                        if (!copied || !File.Exists(plan.TargetPath))
+                        {
+                            outcome.Errors.Add(plan.FileName + " could not be copied.");
+                            continue;
+                        }
+                        // a copy of a checked-in file can inherit the read-only flag; it must be writable
+                        LocalFiles.SetReadOnly(plan.TargetPath, false);
+                    }
+                    catch (IOException ex) { outcome.Errors.Add(plan.Document.FileName + ": " + ex.Message); continue; }
+                    catch (UnauthorizedAccessException ex) { outcome.Errors.Add(plan.Document.FileName + ": " + ex.Message); continue; }
+                    catch (Exception ex) { outcome.Errors.Add(plan.Document.FileName + ": " + ex.Message); continue; }
+
+                    copiedFrom[plan.Document.Path] = plan.TargetPath;
+                    string description = plan.Override != null && !string.IsNullOrWhiteSpace(plan.Override.Description)
+                        ? plan.Override.Description.Trim()
+                        : PartNumbers.DescriptionOf(host.ReadProperties(plan.Document), plan.Document.Path);
+                    var item = await CopyTreeOneAsync(plan.Document, plan.TargetPath, plan.Folder, plan.FileName,
+                        partNumber, description, plan.IsRoot, opts, outcome);
+                    if (item == null) continue;
+                    outcome.Copied.Add(item);
+                    if (opts.CopySiblingDrawings && plan.Document.Kind != CadDocumentKind.Drawing)
+                        await CopySiblingDrawingAsync(plan.Document, plan.TargetPath, plan.Folder, partNumber,
+                            description, opts, outcome, seenDrawings, refHost);
+                }
+            }
+            finally
+            {
+                if (originalActive != null && !string.IsNullOrEmpty(originalActive.Path) &&
+                    !SamePath(originalActive, doc) && File.Exists(originalActive.Path))
+                {
+                    try { host.Open(originalActive.Path, originalActive.Kind); } catch (Exception) { }
+                }
+                else if (doc != null && !string.IsNullOrEmpty(doc.Path) && File.Exists(doc.Path))
+                {
+                    try { host.Open(doc.Path, doc.Kind); } catch (Exception) { }
+                }
+            }
+            return outcome;
+        }
+
+        async Task<CopyTreeItem> CopyTreeOneAsync(CadDocument source, string targetPath, string folder, string fileName,
+                                                   string partNumber, string description, bool isRoot,
+                                                   CopyTreeOptions opts, CopyTreeOutcome outcome)
+        {
+            CadDocument copy = null;
+            try
+            {
+                try { copy = host.Open(targetPath, source.Kind); } catch (Exception) { copy = null; }
+                if (copy == null) copy = new CadDocument(targetPath, fileName, source.Kind, null);
+                host.WriteProperty(copy, "Number", partNumber);
+                host.WriteProperty(copy, "PartNo", partNumber);
+                if (!string.IsNullOrWhiteSpace(description)) host.WriteProperty(copy, "Description", description);
+                if (!string.IsNullOrWhiteSpace(opts.ProjectCode)) host.WriteProperty(copy, "Project", opts.ProjectCode.Trim());
+                if (host.HasUnsavedChanges(copy) && !host.Save(copy))
+                {
+                    outcome.Errors.Add(fileName + " could not be saved after its properties were written.");
+                    return null;
+                }
+                var status = await CheckInOneAsync(copy, folder, opts.Comment ?? "", isActive: isRoot,
+                                                   keep: isRoot && opts.KeepCheckedOut);
+                if (status == null)
+                {
+                    outcome.Errors.Add(fileName + ": Kosha sent no answer.");
+                    return null;
+                }
+                return new CopyTreeItem
+                {
+                    SourcePath = source.Path, SourceFileName = source.FileName, Path = targetPath,
+                    FileName = string.IsNullOrEmpty(status.FileName) ? fileName : status.FileName,
+                    Folder = folder, PartNumber = partNumber, DocId = status.Id,
+                    IsDrawing = source.Kind == CadDocumentKind.Drawing,
+                };
+            }
+            catch (KoshaException ex) { outcome.Errors.Add(fileName + ": " + ex.Message); return null; }
+            catch (IOException ex) { outcome.Errors.Add(fileName + ": " + ex.Message); return null; }
+            catch (UnauthorizedAccessException ex) { outcome.Errors.Add(fileName + ": " + ex.Message); return null; }
+            catch (Exception ex) { outcome.Errors.Add(fileName + ": " + ex.Message); return null; }
+            finally
+            {
+                if (copy != null)
+                {
+                    try { host.Close(copy); } catch (Exception) { }
+                }
+            }
+        }
+
+        async Task CopySiblingDrawingAsync(CadDocument model, string modelTargetPath, string folder, string partNumber,
+                                            string description, CopyTreeOptions opts, CopyTreeOutcome outcome,
+                                            HashSet<string> seenDrawings, ICadHostReferences refHost)
+        {
+            string source = FindSiblingDrawing(model.Path);
+            if (string.IsNullOrEmpty(source) || !seenDrawings.Add(source)) return;
+            string name = Path.GetFileName(source);
+            string target = settings.LocalPathFor(folder, name);
+            if (string.IsNullOrEmpty(target))
+            {
+                outcome.Errors.Add(name + ": the workspace folder is not set.");
+                return;
+            }
+            if (PathsEqual(source, target))
+            {
+                outcome.Errors.Add(name + ": the drawing is already in that Kosha folder.");
+                return;
+            }
+            if (File.Exists(target))
+            {
+                outcome.Errors.Add(name + ": a drawing already exists in " + folder + ".");
+                return;
+            }
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [model.Path] = modelTargetPath };
+            try
+            {
+                string dir = Path.GetDirectoryName(target);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                bool copied = refHost != null ? refHost.CopyDocument(source, target, map) : CopyFile(source, target);
+                if (!copied || !File.Exists(target))
+                {
+                    outcome.Errors.Add(name + " could not be copied.");
+                    return;
+                }
+                LocalFiles.SetReadOnly(target, false);
+            }
+            catch (IOException ex) { outcome.Errors.Add(name + ": " + ex.Message); return; }
+            catch (UnauthorizedAccessException ex) { outcome.Errors.Add(name + ": " + ex.Message); return; }
+            catch (Exception ex) { outcome.Errors.Add(name + ": " + ex.Message); return; }
+            var drawing = new CadDocument(source, name, CadDocumentKind.Drawing, null);
+            var item = await CopyTreeOneAsync(drawing, target, folder, name, partNumber, description, false, opts, outcome);
+            if (item != null)
+            {
+                item.IsDrawing = true;
+                outcome.Copied.Add(item);
+            }
+        }
+
+        static bool CopyFile(string source, string target)
+        {
+            File.Copy(source, target, false);
+            return File.Exists(target);
+        }
+
+        // ----------------------------------------------------- rename or move
+        /// <summary>
+        /// Renames and/or moves a checked-in file in Kosha and in the workspace, optionally changing its part
+        /// number, and repoints every parent assembly that Kosha reports (BOM where-used) at the new file.
+        /// </summary>
+        public async Task<RenameOrMoveOutcome> RenameOrMoveAsync(DocumentState st, string newKoshaFolder,
+                                                                  string newFileName, string newPartNumber, string reason)
+        {
+            if (st == null || st.Document == null || st.Status == null || !st.Status.Exists)
+                throw new KoshaException("Only a file that is in Kosha can be renamed or moved. Check it in first.",
+                                         0, "not_in_kosha");
+            var doc = st.Document;
+            string oldPath = doc.Path;
+            string requestedFolder = string.IsNullOrWhiteSpace(newKoshaFolder) ? "" : NormalizeKoshaFolder(newKoshaFolder);
+            string previewFolder = requestedFolder.Length > 0 ? requestedFolder : st.Folder;
+            string previewName = string.IsNullOrWhiteSpace(newFileName) ? doc.FileName : newFileName.Trim();
+            string previewTarget = settings.LocalPathFor(previewFolder, previewName);
+            if (!string.IsNullOrEmpty(previewTarget) && !PathsEqual(oldPath, previewTarget) && File.Exists(previewTarget))
+                throw new KoshaException(previewName + " already exists locally at " + previewTarget + ". Choose another name or folder.",
+                                         0, "local_exists");
+
+            var relocated = await api.RelocateAsync(new RelocateRequest
+            {
+                DocumentId = st.Status.Id,
+                NewFolder = requestedFolder,
+                NewFileName = (newFileName ?? "").Trim(),
+                NewPartNumber = (newPartNumber ?? "").Trim(),
+                Reason = reason ?? "",
+            });
+            if (relocated == null)
+                throw new KoshaException("Kosha sent no answer, so nothing was moved.", 0, "no_answer");
+
+            string responseName = string.IsNullOrEmpty(relocated.FileName) ? doc.FileName : relocated.FileName;
+            string responseFolder = !string.IsNullOrEmpty(relocated.Folder) ? relocated.Folder
+                : requestedFolder.Length > 0 ? requestedFolder : st.Folder;
+            string targetPath = settings.LocalPathFor(responseFolder, responseName);
+            if (string.IsNullOrEmpty(targetPath))
+                throw new KoshaException("Kosha could not work out where " + responseName +
+                                         " belongs: the workspace folder is not set.", 0, "workspace");
+
+            var outcome = new RenameOrMoveOutcome
+            {
+                DocumentId = relocated.Id, OldPath = oldPath, NewPath = targetPath, FileName = responseName,
+                Folder = responseFolder, PartNumber = relocated.PartNumber ?? "",
+            };
+            bool wasReadOnly = File.Exists(oldPath) && LocalFiles.IsReadOnly(oldPath);
+            string partNumber = (newPartNumber ?? "").Trim().ToUpperInvariant();
+            if (partNumber.Length > 0)
+            {
+                try
+                {
+                    if (wasReadOnly) LocalFiles.SetReadOnly(oldPath, false);
+                    host.WriteProperty(doc, "PartNo", partNumber);
+                    host.WriteProperty(doc, "Number", partNumber);
+                    if (host.HasUnsavedChanges(doc) && !host.Save(doc))
+                        outcome.Skipped.Add("The new part number could not be saved into the CAD file.");
+                    if (wasReadOnly && PathsEqual(oldPath, targetPath)) LocalFiles.SetReadOnly(oldPath, true);
+                }
+                catch (Exception ex)
+                {
+                    outcome.Skipped.Add("The new part number could not be written into the CAD file: " + ex.Message);
+                }
+            }
+
+            if (!PathsEqual(oldPath, targetPath))
+            {
+                try
+                {
+                    if (!File.Exists(oldPath))
+                    {
+                        outcome.Skipped.Add(doc.FileName + " is not on this PC, so only Kosha was updated.");
+                    }
+                    else
+                    {
+                        LocalFiles.SetReadOnly(oldPath, false);
+                        string dir = Path.GetDirectoryName(targetPath);
+                        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                        var workspaceHost = host as ICadHostWorkspace;
+                        bool moved = false;
+                        if (workspaceHost != null)
+                        {
+                            try { moved = workspaceHost.SaveAs(doc, targetPath) && File.Exists(targetPath); }
+                            catch (Exception) { moved = false; }
+                        }
+                        if (!moved) File.Move(oldPath, targetPath);
+                        if (File.Exists(oldPath) && !PathsEqual(oldPath, targetPath))
+                        {
+                            LocalFiles.SetReadOnly(oldPath, false);
+                            File.Delete(oldPath);
+                        }
+                        LocalFiles.SetReadOnly(targetPath, wasReadOnly);
+                    }
+                }
+                catch (IOException ex)
+                {
+                    outcome.Errors.Add("Kosha was updated, but the local copy could not be moved: " + ex.Message);
+                }
+                catch (UnauthorizedAccessException ex)
+                {
+                    outcome.Errors.Add("Kosha was updated, but the local copy could not be moved: " + ex.Message);
+                }
+            }
+
+            var parents = relocated.WhereUsed ?? new List<WhereUsedDocument>();
+            if (!PathsEqual(oldPath, targetPath) && parents.Count > 0)
+            {
+                var refHost = host as ICadHostReferences;
+                if (refHost == null)
+                {
+                    outcome.Skipped.Add("This CAD program cannot update assembly references automatically. Open the " +
+                                        "parent assemblies and replace their reference to " + responseName + ".");
+                }
+                else
+                {
+                    foreach (var parent in parents)
+                    {
+                        if (parent == null || string.IsNullOrEmpty(parent.FileName)) continue;
+                        string parentFolder = string.IsNullOrEmpty(parent.Folder) ? st.Folder : parent.Folder;
+                        string parentPath = settings.LocalPathFor(parentFolder, parent.FileName);
+                        if (string.IsNullOrEmpty(parentPath) || !File.Exists(parentPath))
+                        {
+                            outcome.Skipped.Add(parent.FileName + " is not in your workspace, so its reference was not updated.");
+                            continue;
+                        }
+                        bool parentReadOnly = LocalFiles.IsReadOnly(parentPath);
+                        try
+                        {
+                            if (parentReadOnly) LocalFiles.SetReadOnly(parentPath, false);
+                            if (refHost.ReplaceReference(parentPath, oldPath, targetPath))
+                                outcome.UpdatedReferences.Add(parent.FileName);
+                            else
+                                outcome.Errors.Add("The reference in " + parent.FileName + " could not be updated.");
+                        }
+                        catch (Exception ex)
+                        {
+                            outcome.Errors.Add("The reference in " + parent.FileName + " could not be updated: " + ex.Message);
+                        }
+                        finally
+                        {
+                            if (parentReadOnly) LocalFiles.SetReadOnly(parentPath, true);
+                        }
+                    }
+                }
+            }
+            return outcome;
+        }
+
         // ---------------------------------------------------------- bulk create/upload
         /// <summary>
         /// Numbers (when needed) and checks in a local assembly and its parts deepest first, into
@@ -980,6 +1473,13 @@ namespace Kosha.CadCore
         static bool SamePath(CadDocument a, CadDocument b) =>
             a != null && b != null && string.Equals(a.Path ?? "", b.Path ?? "", StringComparison.OrdinalIgnoreCase);
 
+        static bool PathsEqual(string a, string b)
+        {
+            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
+            try { return string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase); }
+            catch (Exception) { return false; }
+        }
+
         /// <summary>Selected paths as a set; both the full path and the file name are accepted, ignoring case.</summary>
         static HashSet<string> SelectionSet(IEnumerable<string> selectedPaths)
         {
@@ -1003,6 +1503,23 @@ namespace Kosha.CadCore
             string path = doc.Path ?? "";
             return selected.Contains(path) || selected.Contains(path.Replace('\\', '/')) ||
                    (!string.IsNullOrEmpty(doc.FileName) && selected.Contains(doc.FileName));
+        }
+
+        static CopyTreeItemOverride FindCopyOverride(Dictionary<string, CopyTreeItemOverride> overrides, string path,
+                                                       string fileName)
+        {
+            if (overrides == null) return null;
+            CopyTreeItemOverride found;
+            if (!string.IsNullOrEmpty(path) && overrides.TryGetValue(path, out found) && found != null) return found;
+            if (!string.IsNullOrEmpty(fileName) && overrides.TryGetValue(fileName, out found) && found != null) return found;
+            foreach (var kv in overrides)
+            {
+                if (kv.Value == null) continue;
+                if (string.Equals(kv.Key, path, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(Path.GetFileName(kv.Key ?? ""), fileName, StringComparison.OrdinalIgnoreCase))
+                    return kv.Value;
+            }
+            return null;
         }
 
         static BulkItemOverride FindOverride(Dictionary<string, BulkItemOverride> overrides, string path, string fileName)
