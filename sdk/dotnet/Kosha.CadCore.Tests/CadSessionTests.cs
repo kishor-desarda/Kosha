@@ -572,6 +572,122 @@ namespace Kosha.CadCore.Tests
             Assert.That((string)drwAsm.Props["part_number"], Is.EqualTo("1002-000"));
             Assert.That(drwAsm.DrawingPdf, Is.Not.Null);
         }
+
+        [Test]
+        public async Task InspectAssemblyTree_ComputesAllSyncStates()
+        {
+            var upToDate = host.Add(Ws("Products", "MX-10 Up to date.sldprt"), CadDocumentKind.Part, "current");
+            var outOfDate = host.Add(Ws("Products", "MX-11 Out of date.sldprt"), CadDocumentKind.Part, "old local");
+            var localModified = host.Add(Ws("Products", "MX-12 Local modified.sldprt"), CadDocumentKind.Part, "checked in");
+            var checkedOutByMe = host.Add(Ws("Products", "MX-13 Mine.sldprt"), CadDocumentKind.Part, "mine");
+            var checkedOutByOther = host.Add(Ws("Products", "MX-14 Theirs.sldprt"), CadDocumentKind.Part, "theirs");
+            var notInKosha = host.Add(Ws("Products", "MX-15 New.sldprt"), CadDocumentKind.Part, "new");
+            var outside = host.Add(Path.Combine(root, "Desktop", "MX-16 Outside.sldprt"), CadDocumentKind.Part, "outside");
+            var rootAsm = host.Add(Ws("Products", "MX-20 Assembly.sldasm"), CadDocumentKind.Assembly, "assembly");
+            host.References[rootAsm.Path] = new List<CadDocument>
+            {
+                upToDate, outOfDate, localModified, checkedOutByMe, checkedOutByOther, notInKosha, outside,
+            };
+
+            foreach (var d in new[] { upToDate, outOfDate, localModified, checkedOutByMe, checkedOutByOther, rootAsm })
+                await session.CheckInAsync(await session.DescribeAsync(d), "", "", "", false, false);
+
+            server.Find("Kosha/Products", outOfDate.FileName).Content = System.Text.Encoding.UTF8.GetBytes("newer server copy");
+            File.SetAttributes(localModified.Path, FileAttributes.Normal);
+            File.WriteAllText(localModified.Path, "my local edit");
+            server.Find("Kosha/Products", checkedOutByMe.FileName).CheckedOutBy = server.UserId;
+            server.Find("Kosha/Products", checkedOutByOther.FileName).CheckedOutBy = 99;
+
+            var nodes = await session.InspectAssemblyTreeAsync(rootAsm);
+            Assert.That(nodes.Select(n => n.FileName), Is.EqualTo(new[]
+            {
+                upToDate.FileName, outOfDate.FileName, localModified.FileName, checkedOutByMe.FileName,
+                checkedOutByOther.FileName, notInKosha.FileName, outside.FileName, rootAsm.FileName,
+            }));
+            var byName = nodes.ToDictionary(n => n.FileName);
+
+            Assert.That(byName[upToDate.FileName].SyncState, Is.EqualTo(CadSyncState.UpToDate));
+            Assert.That(byName[upToDate.FileName].SyncStateKey, Is.EqualTo("up_to_date"));
+            Assert.That(byName[upToDate.FileName].ServerVersion, Is.EqualTo(1));
+            Assert.That(byName[upToDate.FileName].LatestSha, Is.Not.Empty);
+            Assert.That(byName[upToDate.FileName].LocalDiffersFromServer, Is.False);
+
+            Assert.That(byName[outOfDate.FileName].SyncState, Is.EqualTo(CadSyncState.OutOfDate));
+            Assert.That(byName[outOfDate.FileName].SyncStateKey, Is.EqualTo("out_of_date"));
+            Assert.That(byName[outOfDate.FileName].LocalDiffersFromServer, Is.True);
+
+            Assert.That(byName[localModified.FileName].SyncState, Is.EqualTo(CadSyncState.LocalModified));
+            Assert.That(byName[localModified.FileName].SyncStateKey, Is.EqualTo("local_modified"));
+
+            Assert.That(byName[checkedOutByMe.FileName].SyncState, Is.EqualTo(CadSyncState.CheckedOutByMe));
+            Assert.That(byName[checkedOutByMe.FileName].SyncStateKey, Is.EqualTo("checked_out_by_me"));
+
+            Assert.That(byName[checkedOutByOther.FileName].SyncState, Is.EqualTo(CadSyncState.CheckedOutByOther));
+            Assert.That(byName[checkedOutByOther.FileName].SyncStateKey, Is.EqualTo("checked_out_by_other"));
+
+            Assert.That(byName[notInKosha.FileName].SyncState, Is.EqualTo(CadSyncState.New));
+            Assert.That(byName[notInKosha.FileName].SyncStateKey, Is.EqualTo("new"));
+            Assert.That(byName[notInKosha.FileName].LatestSha, Is.Empty);
+
+            Assert.That(byName[outside.FileName].SyncState, Is.EqualTo(CadSyncState.OutsideWorkspace));
+            Assert.That(byName[outside.FileName].SyncStateKey, Is.EqualTo("outside_workspace"));
+
+            Assert.That(byName[rootAsm.FileName].SyncState, Is.EqualTo(CadSyncState.UpToDate));
+
+            // the Active tab gets the same semaphore from DescribeAsync
+            Assert.That((await session.DescribeAsync(upToDate)).SyncState, Is.EqualTo(CadSyncState.UpToDate));
+            Assert.That((await session.DescribeAsync(outOfDate)).SyncState, Is.EqualTo(CadSyncState.OutOfDate));
+            Assert.That((await session.DescribeAsync(localModified)).SyncState, Is.EqualTo(CadSyncState.LocalModified));
+            Assert.That((await session.DescribeAsync(checkedOutByMe)).SyncState, Is.EqualTo(CadSyncState.CheckedOutByMe));
+            Assert.That((await session.DescribeAsync(checkedOutByOther)).SyncState, Is.EqualTo(CadSyncState.CheckedOutByOther));
+            Assert.That((await session.DescribeAsync(notInKosha)).SyncState, Is.EqualTo(CadSyncState.New));
+            Assert.That((await session.DescribeAsync(outside)).SyncState, Is.EqualTo(CadSyncState.OutsideWorkspace));
+            var active = await session.DescribeAsync(outOfDate);
+            Assert.That(active.SyncStateKey, Is.EqualTo("out_of_date"));
+            Assert.That(active.ServerVersion, Is.EqualTo(1));
+            Assert.That(active.LatestSha, Is.Not.Empty);
+            Assert.That(active.LocalDiffersFromServer, Is.True);
+        }
+
+        [Test]
+        public async Task GetOutOfDateTree_UpdatesOnlyOutOfDateFiles_AndPreservesLocalModified()
+        {
+            var current = host.Add(Ws("Products", "MX-30 Current.sldprt"), CadDocumentKind.Part, "current");
+            var stale = host.Add(Ws("Products", "MX-31 Stale.sldprt"), CadDocumentKind.Part, "old local");
+            var modified = host.Add(Ws("Products", "MX-32 Modified.sldprt"), CadDocumentKind.Part, "checked in");
+            var mine = host.Add(Ws("Products", "MX-34 Mine.sldprt"), CadDocumentKind.Part, "checked in mine");
+            var rootAsm = host.Add(Ws("Products", "MX-33 Machine.sldasm"), CadDocumentKind.Assembly, "asm old");
+            host.References[rootAsm.Path] = new List<CadDocument> { current, stale, modified, mine };
+            foreach (var d in new[] { current, stale, modified, mine, rootAsm })
+                await session.CheckInAsync(await session.DescribeAsync(d), "", "", "", false, false);
+
+            server.Find("Kosha/Products", stale.FileName).Content = System.Text.Encoding.UTF8.GetBytes("server newer part");
+            server.Find("Kosha/Products", rootAsm.FileName).Content = System.Text.Encoding.UTF8.GetBytes("server newer asm");
+            File.SetAttributes(modified.Path, FileAttributes.Normal);
+            File.WriteAllText(modified.Path, "my unpublished work");
+            server.Find("Kosha/Products", mine.FileName).CheckedOutBy = server.UserId;
+            File.SetAttributes(mine.Path, FileAttributes.Normal);
+            File.WriteAllText(mine.Path, "my checked-out work");
+
+            var outcome = await session.GetOutOfDateTreeAsync(rootAsm);
+            Assert.That(outcome.Errors, Is.Empty);
+            Assert.That(outcome.Succeeded, Is.EquivalentTo(new[] { stale.FileName, rootAsm.FileName }));
+            Assert.That(outcome.Succeeded, Does.Not.Contain(mine.FileName), "a checked-out file is never replaced");
+            Assert.That(File.ReadAllText(stale.Path), Is.EqualTo("server newer part"));
+            Assert.That(File.ReadAllText(rootAsm.Path), Is.EqualTo("server newer asm"));
+            Assert.That(File.ReadAllText(modified.Path), Is.EqualTo("my unpublished work"), "local work is never replaced");
+            Assert.That(File.ReadAllText(mine.Path), Is.EqualTo("my checked-out work"), "checked-out work is never replaced");
+            Assert.That(File.ReadAllText(current.Path), Is.EqualTo("current"));
+            Assert.That(LocalFiles.IsReadOnly(stale.Path), Is.True);
+            Assert.That(host.Log, Does.Contain("close MX-33 Machine.sldasm"));
+            Assert.That(host.Log, Does.Contain("open MX-33 Machine.sldasm"));
+
+            var again = await session.GetOutOfDateTreeAsync(rootAsm);
+            Assert.That(again.Succeeded, Is.Empty);
+            Assert.That(again.Skipped, Is.Empty);
+            Assert.That(again.Errors, Is.Empty);
+            Assert.That(again.Summary(), Is.EqualTo("Nothing needed doing."));
+        }
     }
 
     public class SettingsAndRulesTests

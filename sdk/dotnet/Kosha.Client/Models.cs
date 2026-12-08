@@ -24,6 +24,8 @@ namespace Kosha.Client
         [JsonProperty("exists")] public bool Exists { get; set; } = true;
         [JsonProperty("id")] public int Id { get; set; }
         [JsonProperty("folder_id")] public int FolderId { get; set; }
+        /// <summary>The part (item) this file belongs to, so the pane can show "where used" without a second lookup.</summary>
+        [JsonProperty("item_id")] public int? ItemId { get; set; }
         [JsonProperty("filename")] public string FileName { get; set; }
         [JsonProperty("part_number")] public string PartNumber { get; set; }
         [JsonProperty("description")] public string Description { get; set; }

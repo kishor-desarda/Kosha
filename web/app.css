@@ -891,6 +891,23 @@ dialog.palette { width: min(640px, 94vw); margin-top: 12vh; }
 .cad-search-box .icon-file { flex: none; color: var(--muted); }
 .cad-search-box .input { flex: 1; min-width: 0; }
 .cad-search-results { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+
+/* Sync semaphore, assembly filters and "where used" in the CAD Task Pane */
+.cad-sync-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.cad-sync-summary-text { color: var(--muted); font-size: 11.5px; line-height: 1.4; }
+.cad-sync-summary-text.has-stale { color: var(--err); font-weight: 600; }
+.cad-sync-summary .btn { margin-left: auto; }
+.cad-sync-filters { margin: 0; }
+.cad-sync-filters button { min-height: 26px; padding: 3px 8px; font-size: 11.5px; }
+.cad-filter-empty { padding: 10px 4px; }
+.cad-where-used-body { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px 10px; }
+.cad-where-used .cad-doc { padding: 7px 8px; }
+.cad-sync-banner { flex-wrap: wrap; }
+.cad-sync-banner .cad-note { margin-top: 3px; }
+.cad-sync-banner .cad-btns { margin-top: 6px; }
+.cad-live-notice { align-items: center; }
+.cad-live-notice > div { flex: 1; min-width: 0; }
+.cad-live-notice .cad-btns { flex: none; }
 @media (min-width: 420px) {
   .cad-open-full span { display: inline; }
   .cad-program { max-width: 140px; }

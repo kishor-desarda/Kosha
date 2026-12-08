@@ -169,7 +169,8 @@ namespace Kosha.CadCore.Tests
 
         JObject Summary(Doc d) => JObject.FromObject(new
         {
-            exists = true, id = d.Id, folder_id = FolderId(d.Folder), filename = d.FileName, revision = d.Revision, version = d.Version, state = d.State,
+            exists = true, id = d.Id, folder_id = FolderId(d.Folder), item_id = d.Id + 100, filename = d.FileName,
+            revision = d.Revision, version = d.Version, state = d.State,
             state_label = d.State == "released" ? "Released" : "In work", checked_out_by = d.CheckedOutBy,
             checked_out_name = d.CheckedOutBy == null ? null : d.CheckedOutBy == UserId ? "Asha Menon" : "Daniel Okafor",
             latest_sha = Sha(d.Content),

@@ -95,6 +95,40 @@ function shortStateChip(value) {
   return value ? stateChip(value, STATE_LABEL[value]) : null;
 }
 
+// The sync semaphore the CAD add-in computes locally against Kosha's latest version.
+const SYNC_LABEL = {
+  up_to_date: 'Up to date',
+  local_modified: 'Modified locally',
+  out_of_date: 'Out of date',
+  checked_out_by_me: 'Checked out to you',
+  checked_out_by_other: 'Checked out to other',
+  new: 'New',
+  outside_workspace: 'Outside workspace',
+};
+
+const SYNC_CHIP = {
+  up_to_date: 'chip st-released',
+  local_modified: 'chip st-spares_only',
+  out_of_date: 'chip st-superseded',
+  checked_out_by_me: 'chip st-in_work',
+  checked_out_by_other: 'chip st-spares_only',
+  new: 'chip st-draft',
+  outside_workspace: 'chip out',
+};
+
+function syncKeyOf(value) {
+  const key = str(value).trim().toLowerCase().replace(/[\s-]+/g, '_');
+  return Object.prototype.hasOwnProperty.call(SYNC_LABEL, key) ? key : '';
+}
+
+function syncChip(key, options = {}) {
+  const name = str(options.name).trim();
+  let label = SYNC_LABEL[key] || '';
+  if (key === 'checked_out_by_other' && name) label = `Checked out to ${name}`;
+  if (key === 'out_of_date' && options.long) label = 'Out of date — newer version in Kosha';
+  return { key, label, cls: SYNC_CHIP[key] || 'chip' };
+}
+
 // A page that was left behind must not write into the state of the page the person moved on to.
 function alive(session) {
   return Boolean(session) && A === session && !session.disposed;
@@ -273,6 +307,11 @@ function normalizeState(raw) {
     document.checked_out_by_name ?? '';
   const checkedOutBy = checkedOutByRaw && typeof checkedOutByRaw === 'object'
     ? str(checkedOutByRaw.name ?? checkedOutByRaw.full_name ?? checkedOutByRaw.username) : str(checkedOutByRaw);
+  const syncState = syncKeyOf(source.syncState ?? source.sync_state ?? '');
+  const localDiffers = Boolean(source.localDiffers ?? source.local_differs ?? source.localDiffersFromServer);
+  const serverVersion = Number(source.serverVersion ?? source.server_version ?? 0) || 0;
+  const latestSha = str(source.latestSha ?? source.latest_sha ?? '');
+  const itemId = num(source.itemId ?? source.item_id ?? document.itemId ?? document.item_id ?? file.itemId);
   return {
     filename,
     filePath: path,
@@ -292,10 +331,20 @@ function normalizeState(raw) {
     checkedOut: Boolean(source.checkedOut ?? source.checked_out ?? source.isCheckedOut ?? source.checkout?.mine ??
       source.checkout?.isMine ?? (document.checked_out_by && document.checked_out_by === S.user?.id)),
     checkedOutBy,
+    syncState,
+    localDiffers,
+    serverVersion,
+    latestSha,
+    itemId,
   };
 }
 
 function nodeStatus(node) {
+  const sync = syncKeyOf(node.syncState ?? node.sync_state);
+  if (sync) {
+    const info = syncChip(sync, { name: node.checkedOutBy ?? node.checked_out_by ?? node.checkedOutByName });
+    return { label: info.label, cls: info.cls, sync };
+  }
   const outside = node.outsideWorkspace ?? node.outside_workspace ?? node.inWorkspace === false;
   if (outside) return { label: 'Outside workspace', cls: 'chip out' };
   const raw = node.status ?? node.koshaStatus ?? node.kosha_status ?? node.pdmStatus;
@@ -356,6 +405,11 @@ function normalizeAssembly(raw) {
         : Number.isFinite(Number(entry.level)) ? Number(entry.level) : depth,
       checked: entry.selected !== false && entry.checked !== false,
       documentId: num(entry.documentId ?? entry.document_id ?? entry.id),
+      itemId: num(entry.itemId ?? entry.item_id),
+      syncState: syncKeyOf(entry.syncState ?? entry.sync_state ?? ''),
+      localDiffers: Boolean(entry.localDiffers ?? entry.local_differs),
+      serverVersion: Number(entry.serverVersion ?? entry.server_version ?? 0) || 0,
+      latestSha: str(entry.latestSha ?? entry.latest_sha ?? ''),
     };
     node.statusInfo = nodeStatus(node);
     nodes.push(node);
@@ -520,6 +574,25 @@ function refreshNotices() {
   }
 }
 
+// Another engineer changed a file in Kosha: say so without redrawing the tab under the person's hands.
+function showLiveNotice(detail) {
+  if (!A || A.disposed || !A.ui?.notices) return;
+  if (A.ui.notices.querySelector('.cad-live-notice')) return;
+  const kind = str(detail && (detail.event ?? detail.kind ?? detail.type));
+  const text = kind === 'file.checked_out'
+    ? 'Another engineer checked out a file in Kosha.'
+    : kind === 'revision.released'
+      ? 'A revision was released in Kosha.'
+      : 'Another engineer updated a file in Kosha.';
+  const notice = h('div', { class: 'banner info cad-live-notice', role: 'status' }, icon('info'),
+    h('div', null, text, ' Refresh to see the current status.'),
+    h('div', { class: 'cad-btns' },
+      h('button', { class: 'btn sm primary', onclick: event => { notice.remove(); refreshAll(event.currentTarget); } },
+        icon('refresh', 14), 'Refresh'),
+      h('button', { class: 'btn sm ghost', title: 'Keep what is on screen', onclick: () => notice.remove() }, 'Not now')));
+  A.ui.notices.appendChild(notice);
+}
+
 // ------------------------------------------------------------------ tab 1: active CAD
 
 function folderSelect(selected, onPick) {
@@ -561,9 +634,12 @@ function renderActiveTab() {
     return;
   }
 
-  const status = state.checkedOut ? h('span', { class: 'chip st-in_work' }, 'Checked out to you')
-    : state.checkedOutBy ? h('span', { class: 'chip st-spares_only' }, `Checked out to ${state.checkedOutBy}`)
-      : shortStateChip(state.state);
+  const sync = syncKeyOf(state.syncState);
+  const syncInfo = sync ? syncChip(sync, { name: state.checkedOutBy, long: true }) : null;
+  const status = syncInfo ? h('span', { class: syncInfo.cls, title: syncInfo.label }, syncInfo.label)
+    : state.checkedOut ? h('span', { class: 'chip st-in_work' }, 'Checked out to you')
+      : state.checkedOutBy ? h('span', { class: 'chip st-spares_only' }, `Checked out to ${state.checkedOutBy}`)
+        : shortStateChip(state.state);
   const card = h('div', { class: 'cad-file-card' },
     h('div', { class: 'cad-file-head' },
       h('span', { class: 'cad-file-icon' }, icon(state.kind === 'Drawing' ? 'file' : 'cube', 18)),
@@ -579,7 +655,9 @@ function renderActiveTab() {
     state.status ? h('div', { class: 'cad-note' }, state.status) : null);
   mount(wrap, card);
   const assembly = state.kind === 'Assembly';
-  if (state.warning) wrap.appendChild(banner('warn', state.warning));
+  if (sync === 'out_of_date') wrap.appendChild(outOfDateBanner(state));
+  else if (state.warning) wrap.appendChild(banner('warn', state.warning));
+  if (state.itemId || state.documentId) wrap.appendChild(whereUsedSection(state));
   if (state.insideWorkspace === false) {
     wrap.appendChild(banner('warn', assembly
       ? 'This assembly is outside the CAD workspace. Choose a Kosha folder below (Save here / Check in here), or open the Assembly tab to create all items and upload the whole local assembly.'
@@ -687,6 +765,94 @@ function renderActiveTab() {
   wrap.appendChild(propertiesSection(state));
 }
 
+function outOfDateBanner(state) {
+  const button = h('button', { class: 'btn primary sm', onclick: () => runHost(button, 'get the latest file', 'getLatest',
+    { includeChildren: false }, { ok: `${state.filename} is up to date.`, after: () => refreshActive() }) },
+  icon('download', 14), 'Get latest now');
+  return h('div', { class: 'banner warn cad-sync-banner', role: 'alert' }, icon('warn'),
+    h('div', null,
+      h('strong', null, 'Out of date — newer version in Kosha.'),
+      h('div', { class: 'cad-note' },
+        'Your local copy is older than the latest checked-in version. Get latest before editing so your work starts from the current file.'),
+      h('div', { class: 'cad-btns' }, button)));
+}
+
+// Blast radius before editing: every parent assembly whose BOM uses this part.
+function whereUsedSection(state) {
+  const title = h('span', null, 'Where used');
+  const hint = h('span', { class: 'muted small' }, 'Open to check');
+  const body = h('div', { class: 'cad-where-used-body' });
+  const details = h('details', { class: 'cad-props cad-where-used' }, h('summary', null, title, hint), body);
+  let itemId = state.itemId || null;
+  let loaded = false;
+  let loading = false;
+  let entries = [];
+  let error = '';
+
+  const paint = () => {
+    title.textContent = loaded ? `Where used (${entries.length})` : 'Where used';
+    hint.textContent = loaded ? '' : loading ? 'Checking…' : 'Open to check';
+    if (loading) { mount(body, loadingBox('Checking where this part is used…')); return; }
+    if (error) {
+      mount(body, banner('err', `Could not check where used: ${error}`),
+        h('div', { class: 'cad-btns' }, h('button', { class: 'btn sm', onclick: () => { error = ''; load(); } },
+          icon('refresh', 14), 'Try again')));
+      return;
+    }
+    if (!loaded) return;
+    if (!entries.length) {
+      mount(body, h('div', { class: 'cad-note' }, 'No other assembly uses this part yet.'));
+      return;
+    }
+    mount(body, h('div', { class: 'cad-doc-list' }, entries.map(whereUsedRow)));
+  };
+
+  const load = async () => {
+    if (loaded || loading) return;
+    loading = true;
+    paint();
+    try {
+      if (!itemId && state.documentId) {
+        const detail = await get(`/api/documents/${state.documentId}`);
+        itemId = num(detail?.item?.id ?? detail?.item_id);
+      }
+      if (!itemId) {
+        entries = [];
+      } else {
+        const result = await get(`/api/items/${itemId}`);
+        entries = toList(result?.where_used);
+      }
+      loaded = true;
+    } catch (loadError) {
+      error = errText(loadError);
+    } finally {
+      loading = false;
+      if (A && !A.disposed) paint();
+    }
+  };
+
+  details.addEventListener('toggle', () => { if (details.open) load(); });
+  return details;
+}
+
+function whereUsedRow(entry) {
+  const parentId = num(entry.item_id ?? entry.itemId);
+  const partNumber = str(entry.part_number ?? entry.partNumber) || (parentId ? `Item ${parentId}` : 'Assembly');
+  const qty = Number(entry.qty ?? entry.quantity ?? 0) || 0;
+  return h('div', { class: 'cad-doc' },
+    h('div', { class: 'cad-doc-head' },
+      h('div', { class: 'cad-doc-title' },
+        h('div', { class: 'cad-doc-name' },
+          parentId ? h('a', { href: `#/item/${parentId}` }, partNumber) : h('span', null, partNumber)),
+        h('div', { class: 'cad-doc-meta' },
+          entry.description ? h('span', { class: 'ellipsis', title: str(entry.description) }, str(entry.description)) : null,
+          entry.bom_revision ? h('span', { class: 'chip' }, `Rev ${str(entry.bom_revision)}`) : null,
+          shortStateChip(entry.bom_state),
+          qty ? h('span', { class: 'mono' }, `Qty ${qty}`) : null)),
+      h('div', { class: 'cad-doc-actions' },
+        parentId ? h('a', { class: 'btn sm ghost', href: `#/item/${parentId}` }, 'Open assembly') : null)));
+}
+
 function propertiesSection(_state) {
   const list = h('div', { class: 'cad-prop-list' });
   const filter = h('input', { class: 'input', type: 'search', placeholder: 'Filter properties…',
@@ -785,6 +951,46 @@ async function nextNumber(button, target, prefix) {
 
 // ------------------------------------------------------------------ tab 2: assembly
 
+const ASSEMBLY_FILTERS = [
+  ['all', 'All'],
+  ['out_of_date', 'Out of date'],
+  ['modified_new', 'Modified / New'],
+  ['checked_out', 'Checked out'],
+];
+
+function syncCounts(nodes) {
+  const counts = { out_of_date: 0, local_modified: 0, new: 0, checked_out: 0, up_to_date: 0, other: 0 };
+  for (const node of nodes) {
+    const key = syncKeyOf(node.syncState);
+    if (key === 'out_of_date') counts.out_of_date++;
+    else if (key === 'local_modified') counts.local_modified++;
+    else if (key === 'new') counts.new++;
+    else if (key === 'checked_out_by_me' || key === 'checked_out_by_other') counts.checked_out++;
+    else if (key === 'up_to_date') counts.up_to_date++;
+    else counts.other++;
+  }
+  return counts;
+}
+
+function syncSummaryText(counts, total, known) {
+  const parts = [];
+  if (counts.out_of_date) parts.push(`${counts.out_of_date} out of date`);
+  if (counts.local_modified) parts.push(`${counts.local_modified} modified`);
+  if (counts.new) parts.push(`${counts.new} new`);
+  if (counts.checked_out) parts.push(`${counts.checked_out} checked out`);
+  if (parts.length) return parts.join(' · ');
+  if (!known) return `${plural(total, 'file')} in the tree`;
+  return counts.other ? `${plural(counts.up_to_date, 'file')} up to date` : `${plural(total, 'file')} up to date`;
+}
+
+function nodeMatchesFilter(node, filter) {
+  const key = syncKeyOf(node.syncState);
+  if (filter === 'out_of_date') return key === 'out_of_date';
+  if (filter === 'modified_new') return key === 'local_modified' || key === 'new';
+  if (filter === 'checked_out') return key === 'checked_out_by_me' || key === 'checked_out_by_other';
+  return true;
+}
+
 function selectedPaths() {
   if (!A) return [];
   return A.assembly.nodes.filter(node => node.checked)
@@ -830,16 +1036,31 @@ function renderAssemblyTab() {
 
   if (A.projects === null && !A.projectsLoading) loadProjects();
 
+  const counts = syncCounts(A.assembly.nodes);
+  const syncKnown = A.assembly.nodes.some(node => syncKeyOf(node.syncState));
+  const filter = A.assembly.filter || 'all';
   const count = h('span', { class: 'cad-note' }, '');
   A.ui.assemblyCount = count;
+  const summary = h('div', { class: 'cad-sync-summary' },
+    h('span', { class: `cad-sync-summary-text${counts.out_of_date ? ' has-stale' : ''}` },
+      syncSummaryText(counts, A.assembly.nodes.length, syncKnown)),
+    counts.out_of_date > 0 ? h('button', { class: 'btn primary sm', onclick: event => runHost(event.currentTarget,
+      'update the out-of-date files', 'updateOutOfDate', {}, {
+        ok: result => summarize(result, 'All out-of-date files were updated.'),
+        after: () => loadAssembly(),
+      }) }, icon('download', 15), `Update all out-of-date (${counts.out_of_date})`) : null);
+  const filters = h('div', { class: 'seg cad-seg cad-sync-filters', role: 'group', 'aria-label': 'Filter the assembly tree' },
+    ...ASSEMBLY_FILTERS.map(([key, label]) => h('button', { 'aria-pressed': String(filter === key),
+      onclick: () => { A.assembly.filter = key; renderAssemblyTab(); } }, label)));
   const list = h('div', { class: 'cad-node-list' });
+  let visible = 0;
   for (const node of A.assembly.nodes) {
     const checkbox = h('input', { type: 'checkbox', checked: node.checked, 'aria-label': `Select ${node.filename}`,
       onchange: event => { node.checked = event.target.checked; updatePdmState(); } });
     const status = node.statusInfo || nodeStatus(node);
     const partNumber = h('input', { class: 'input', value: node.partNumber || '', placeholder: 'Part number',
       'aria-label': `Part number for ${node.filename}`, oninput: event => { node.partNumber = event.target.value; } });
-    list.appendChild(h('div', { class: 'cad-node', style: { paddingLeft: `${8 + Math.min(node.depth || 0, 8) * 10}px` } },
+    const row = h('div', { class: 'cad-node', style: { paddingLeft: `${8 + Math.min(node.depth || 0, 8) * 10}px` } },
       checkbox,
       h('div', { class: 'cad-node-main' },
         h('div', { class: 'cad-node-title' },
@@ -847,8 +1068,12 @@ function renderAssemblyTab() {
           h('span', { class: 'chip cad-kind' }, node.kind),
           h('span', { class: status.cls }, status.label)),
         node.path && node.path !== node.filename ? h('div', { class: 'cad-node-sub', title: node.path }, node.path) : null,
-        h('div', { class: 'cad-pn-row' }, h('span', null, 'Part no.'), partNumber))));
+        h('div', { class: 'cad-pn-row' }, h('span', null, 'Part no.'), partNumber)));
+    row.hidden = !nodeMatchesFilter(node, filter);
+    if (!row.hidden) visible++;
+    list.appendChild(row);
   }
+  if (!visible) list.appendChild(h('div', { class: 'cad-note cad-filter-empty' }, 'No file matches this filter.'));
   const selectAll = h('button', { class: 'btn sm ghost', onclick: () => {
     for (const node of A.assembly.nodes) node.checked = true;
     for (const input of list.querySelectorAll('input[type=checkbox]')) input.checked = true;
@@ -861,6 +1086,8 @@ function renderAssemblyTab() {
   } }, 'None');
   wrap.appendChild(h('div', { class: 'cad-section' },
     h('h3', null, icon('cube', 15), 'Assembly tree'),
+    summary,
+    filters,
     h('div', { class: 'cad-inline' }, count, h('span', { class: 'spacer' }), selectAll, selectNone),
     list));
 
@@ -1759,7 +1986,7 @@ export async function renderAddin(container, _m, params, { setTitle } = {}) {
     checkout: { partNumber: '', description: '', comment: '', keepCheckedOut: false, withComponents: true },
     nextPrefix: '',
     assembly: {
-      loaded: false, loading: false, error: '', nodes: [], comment: '', keepCheckedOut: false,
+      loaded: false, loading: false, error: '', nodes: [], comment: '', keepCheckedOut: false, filter: 'all',
     },
     bulk: {
       projectId: null, projectCode: '', targetKoshaFolder: '', prefix: '', autoNumberMissing: true,
@@ -1807,9 +2034,19 @@ export async function renderAddin(container, _m, params, { setTitle } = {}) {
       console.error('Kosha CAD: could not subscribe to CAD events', error);
     }
   }
+  const LIVE_SYNC_EVENTS = new Set(['file.checked_in', 'file.checked_out', 'revision.released']);
+  const onLive = event => {
+    if (!alive(session)) return;
+    const detail = event && event.detail && typeof event.detail === 'object' ? event.detail : {};
+    if (!LIVE_SYNC_EVENTS.has(str(detail.event ?? detail.kind ?? detail.type))) return;
+    if (detail.user_id && S.user && Number(detail.user_id) === Number(S.user.id)) return;
+    showLiveNotice(detail);
+  };
+  window.addEventListener('kosha:live', onLive);
   const cleanup = () => {
     session.disposed = true;
     if (A === session) A.disposed = true;
+    try { window.removeEventListener('kosha:live', onLive); } catch (error) { /* page already gone */ }
     try {
       if (offEvent) offEvent();
       else if (eventToken !== null && typeof host.offEvent === 'function') host.offEvent(eventToken);

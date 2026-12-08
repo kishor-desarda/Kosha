@@ -535,6 +535,13 @@ namespace Kosha.CadCore.UI
                     return new { succeeded = r.Succeeded, skipped = r.Skipped, errors = r.Errors, summary = r.Summary() };
                 }
 
+                case "updateOutOfDate":
+                {
+                    var doc = host.ActiveDocument ?? throw new InvalidOperationException("No document is open.");
+                    var r = await session.GetOutOfDateTreeAsync(doc);
+                    return new { succeeded = r.Succeeded, skipped = r.Skipped, errors = r.Errors, summary = r.Summary() };
+                }
+
                 case "bulkUploadAssembly":
                 {
                     var doc = host.ActiveDocument ?? throw new InvalidOperationException("Open an assembly or part in " + host.ProgramName + " first.");
@@ -650,6 +657,11 @@ namespace Kosha.CadCore.UI
                 canGetLatest = st.CanGetLatest,
                 offersComponents = st.OffersComponents,
                 hasUnsavedChanges = host.HasUnsavedChanges(doc),
+                syncState = st.SyncStateKey,
+                localDiffers = st.LocalDiffersFromServer,
+                serverVersion = st.ServerVersion,
+                latestSha = st.LatestSha ?? "",
+                itemId = st.Status?.ItemId ?? 0,
             };
             return new
             {
@@ -699,6 +711,11 @@ namespace Kosha.CadCore.UI
                     canUndo = n.CanUndo,
                     canGetLatest = n.CanGetLatest,
                     hasUnsavedChanges = n.HasUnsavedChanges,
+                    syncState = n.SyncStateKey,
+                    localDiffers = n.LocalDiffersFromServer,
+                    serverVersion = n.ServerVersion,
+                    latestSha = n.LatestSha ?? "",
+                    itemId = n.ItemId ?? 0,
                 }).ToList(),
             };
         }

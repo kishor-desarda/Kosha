@@ -15,6 +15,18 @@ namespace Kosha.CadCore
         bool Confirm(string title, string message);
     }
 
+    /// <summary>How the local CAD file relates to the latest version Kosha holds.</summary>
+    public enum CadSyncState
+    {
+        UpToDate,
+        LocalModified,
+        OutOfDate,
+        CheckedOutByMe,
+        CheckedOutByOther,
+        New,
+        OutsideWorkspace,
+    }
+
     /// <summary>Everything the pane shows about the active document.</summary>
     public sealed class DocumentState
     {
@@ -36,6 +48,12 @@ namespace Kosha.CadCore
         public bool CanUndo { get; set; }
         public bool CanGetLatest { get; set; }
         public bool CanOpenInBrowser { get; set; }
+        public CadSyncState SyncState { get; set; }
+        /// <summary>Stable machine name of <see cref="SyncState"/>, e.g. "out_of_date".</summary>
+        public string SyncStateKey { get; set; } = "";
+        public bool LocalDiffersFromServer { get; set; }
+        public int ServerVersion { get; set; }
+        public string LatestSha { get; set; } = "";
         public bool OffersComponents => Document != null && Document.Kind == CadDocumentKind.Assembly;
     }
 
@@ -74,6 +92,8 @@ namespace Kosha.CadCore
         public Dictionary<string, string> Properties { get; set; } = new Dictionary<string, string>();
         public bool ExistsInKosha { get; set; }
         public int DocId { get; set; }
+        /// <summary>The part this file belongs to, when Kosha has linked one.</summary>
+        public int? ItemId { get; set; }
         public string Revision { get; set; } = "";
         public string State { get; set; } = "";
         public string StateLabel { get; set; } = "";
@@ -84,6 +104,12 @@ namespace Kosha.CadCore
         public bool CanUndo { get; set; }
         public bool CanGetLatest { get; set; }
         public bool HasUnsavedChanges { get; set; }
+        public CadSyncState SyncState { get; set; }
+        /// <summary>Stable machine name of <see cref="SyncState"/>, e.g. "local_modified".</summary>
+        public string SyncStateKey { get; set; } = "";
+        public bool LocalDiffersFromServer { get; set; }
+        public int ServerVersion { get; set; }
+        public string LatestSha { get; set; } = "";
     }
 
     /// <summary>What a tree-wide action did, file by file, so the pane can explain every skipped one.</summary>
@@ -216,12 +242,16 @@ namespace Kosha.CadCore
             st.Properties = CopyProperties(host.ReadProperties(doc));
             if (!doc.IsSaved)
             {
+                st.SyncState = CadSyncState.OutsideWorkspace;
+                st.SyncStateKey = SyncStateKeyOf(st.SyncState);
                 st.Message = "Save the document inside your workspace folder (" + settings.WorkspaceRoot + ") first.";
                 return st;
             }
             string folder = settings.KoshaFolderFor(doc.Path);
             if (folder == null)
             {
+                st.SyncState = CadSyncState.OutsideWorkspace;
+                st.SyncStateKey = SyncStateKeyOf(st.SyncState);
                 st.Message = "This file is outside your Kosha workspace. Save it in a sub-folder of " + settings.WorkspaceRoot + ".";
                 return st;
             }
@@ -233,8 +263,12 @@ namespace Kosha.CadCore
             st.CanOpenInBrowser = true;
 
             st.Status = await api.StatusAsync(folder, doc.FileName);
+            st.ServerVersion = st.Status.Version;
+            st.LatestSha = st.Status.LatestSha ?? "";
             if (!st.Status.Exists)
             {
+                st.SyncState = CadSyncState.New;
+                st.SyncStateKey = SyncStateKeyOf(st.SyncState);
                 st.Message = "Not in Kosha yet." + Environment.NewLine + "Press Check in to add it as revision A.";
                 st.CanCheckIn = true;
                 st.Warning = await SimilarPartWarningAsync(doc);
@@ -242,6 +276,9 @@ namespace Kosha.CadCore
             }
             int myId = await MyIdAsync();
             var s = st.Status;
+            st.LocalDiffersFromServer = LocalDiffers(doc.Path, s.LatestSha);
+            st.SyncState = ComputeSyncState(folder, doc.Path, s, myId, host.HasUnsavedChanges(doc));
+            st.SyncStateKey = SyncStateKeyOf(st.SyncState);
             st.CheckedOutToMe = s.CheckedOutBy.HasValue && s.CheckedOutBy.Value == myId;
             string who = s.CheckedOutBy == null ? "Not checked out" : st.CheckedOutToMe ? "Checked out to you" : "Checked out by " + s.CheckedOutName;
             st.Message = string.Format(CultureInfo.InvariantCulture, "Revision {0} · {1} · version {2}{3}{4}",
@@ -259,6 +296,41 @@ namespace Kosha.CadCore
         }
 
         static string FirstNonEmpty(params string[] values) => values.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v)) ?? "";
+
+        /// <summary>
+        /// The semaphore the Task Pane shows for one file. Check-out wins over content comparison: while a
+        /// file is checked out, local edits are expected and must not be reported as "out of date".
+        /// </summary>
+        static CadSyncState ComputeSyncState(string folder, string path, DocStatus status, int myId, bool hasUnsavedChanges)
+        {
+            if (folder == null) return CadSyncState.OutsideWorkspace;
+            if (status == null || !status.Exists) return CadSyncState.New;
+            if (status.CheckedOutBy.HasValue && status.CheckedOutBy.Value == myId) return CadSyncState.CheckedOutByMe;
+            if (status.CheckedOutBy.HasValue) return CadSyncState.CheckedOutByOther;
+            if (!File.Exists(path)) return CadSyncState.OutOfDate;
+            if (LocalDiffers(path, status.LatestSha))
+            {
+                // a writable copy that differs is the designer's work; a read-only one is an older download
+                return !LocalFiles.IsReadOnly(path) || hasUnsavedChanges
+                    ? CadSyncState.LocalModified
+                    : CadSyncState.OutOfDate;
+            }
+            return CadSyncState.UpToDate;
+        }
+
+        static string SyncStateKeyOf(CadSyncState state)
+        {
+            switch (state)
+            {
+                case CadSyncState.UpToDate: return "up_to_date";
+                case CadSyncState.LocalModified: return "local_modified";
+                case CadSyncState.OutOfDate: return "out_of_date";
+                case CadSyncState.CheckedOutByMe: return "checked_out_by_me";
+                case CadSyncState.CheckedOutByOther: return "checked_out_by_other";
+                case CadSyncState.New: return "new";
+                default: return "outside_workspace";
+            }
+        }
 
         static bool LocalDiffers(string path, string latestSha)
         {
@@ -516,19 +588,32 @@ namespace Kosha.CadCore
                 Material = FirstNonEmpty(host.ReadMaterial(d), PartNumbers.Pick(props, PartNumbers.MaterialKeys)),
                 HasUnsavedChanges = host.HasUnsavedChanges(d),
             };
-            if (folder == null) return node;
+            if (folder == null)
+            {
+                node.SyncState = CadSyncState.OutsideWorkspace;
+                node.SyncStateKey = SyncStateKeyOf(node.SyncState);
+                return node;
+            }
 
             var status = await api.StatusAsync(folder, d.FileName);
             if (status == null || !status.Exists)
             {
+                node.SyncState = CadSyncState.New;
+                node.SyncStateKey = SyncStateKeyOf(node.SyncState);
                 node.CanCheckIn = true;   // a file in the workspace can be added to Kosha
                 return node;
             }
             node.ExistsInKosha = true;
             node.DocId = status.Id;
+            node.ItemId = status.ItemId;
             node.Revision = status.Revision ?? "";
             node.State = status.State ?? "";
             node.StateLabel = status.StateLabel ?? "";
+            node.ServerVersion = status.Version;
+            node.LatestSha = status.LatestSha ?? "";
+            node.LocalDiffersFromServer = LocalDiffers(d.Path, status.LatestSha);
+            node.SyncState = ComputeSyncState(folder, d.Path, status, myId, node.HasUnsavedChanges);
+            node.SyncStateKey = SyncStateKeyOf(node.SyncState);
             node.CheckedOutToMe = status.CheckedOutBy.HasValue && status.CheckedOutBy.Value == myId;
             node.CheckedOutByName = status.CheckedOutName ?? "";
             node.CanCheckOut = status.Action("checkout").Ok;
@@ -663,6 +748,23 @@ namespace Kosha.CadCore
                 catch (UnauthorizedAccessException ex) { outcome.Errors.Add(d.FileName + ": " + ex.Message); }
             }
             return outcome;
+        }
+
+        /// <summary>
+        /// Replaces only the local copies that are strictly out of date. Files edited locally or checked out
+        /// (by anyone) are never touched, so a one-click "update all" cannot destroy unpublished work.
+        /// </summary>
+        public async Task<TreeActionOutcome> GetOutOfDateTreeAsync(CadDocument doc)
+        {
+            var outcome = new TreeActionOutcome();
+            if (doc == null) { outcome.Errors.Add("No document is open."); return outcome; }
+            var nodes = await InspectAssemblyTreeAsync(doc);
+            var outOfDate = nodes.Where(n => n.SyncState == CadSyncState.OutOfDate)
+                                 .Select(n => n.Path)
+                                 .Where(p => !string.IsNullOrWhiteSpace(p))
+                                 .ToList();
+            if (outOfDate.Count == 0) return outcome;
+            return await GetLatestTreeAsync(doc, outOfDate);
         }
 
         // ---------------------------------------------------------- bulk create/upload
