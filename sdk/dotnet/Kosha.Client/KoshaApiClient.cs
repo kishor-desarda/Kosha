@@ -184,6 +184,12 @@ namespace Kosha.Client
                 mc.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
                 form.Add(mc, "mesh", "mesh.stl");
             }
+            if (r.DrawingPdf != null && r.DrawingPdf.Length > 0)
+            {
+                var dc = new ByteArrayContent(r.DrawingPdf);
+                dc.Headers.ContentType = new MediaTypeHeaderValue("application/pdf");
+                form.Add(dc, "pdf", "drawing.pdf");
+            }
             var req = new HttpRequestMessage(HttpMethod.Post, Url("/api/addin/checkin")) { Content = form };
             return JsonConvert.DeserializeObject<DocStatus>(await SendAsync(req, ct).ConfigureAwait(false));
         }

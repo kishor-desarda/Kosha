@@ -455,6 +455,7 @@ function syncTabs() {
 function goTab(key) {
   if (!A || A.disposed || !TAB_KEYS.has(key)) return;
   A.tab = key;
+  try { sessionStorage.setItem('kosha.addin.tab', key); } catch (e) { /* ignore */ }
   syncTabs();
   drawTab();
 }
@@ -489,8 +490,12 @@ function buildShell(container, setTitle) {
         A.host ? h('button', { class: 'btn ghost icon sm', 'aria-label': 'Workspace folder',
           title: 'Choose the folder where Kosha keeps checked-out CAD files', onclick: () => workspaceSettings() },
         icon('settings', 16)) : null,
-        h('a', { class: 'btn ghost sm cad-open-full', href: '#/', title: 'Open the full Kosha web' },
-          icon('external', 14), h('span', null, 'Full web')))));
+        h('a', { class: 'btn ghost sm cad-open-full', href: '#/home', title: 'Browse full Kosha web inside this pane' },
+          icon('home', 14), h('span', null, 'Web')),
+        A.host ? h('button', { class: 'btn ghost icon sm', 'aria-label': 'Open in browser',
+          title: 'Open Kosha in your default web browser',
+          onclick: () => callHost('openExternal', { url: `${location.origin}/#/home` }).catch(() => {}) },
+        icon('external', 14)) : null)));
   const tabBar = tabs(TABS, A.tab, key => goTab(key));
   tabBar.classList.add('cad-tabs');
   const body = h('div', { class: 'cad-body', role: 'tabpanel' });
@@ -573,31 +578,48 @@ function renderActiveTab() {
         : h('span', { class: 'muted' }, 'Not linked to a Kosha folder yet')),
     state.status ? h('div', { class: 'cad-note' }, state.status) : null);
   mount(wrap, card);
+  const assembly = state.kind === 'Assembly';
   if (state.warning) wrap.appendChild(banner('warn', state.warning));
   if (state.insideWorkspace === false) {
-    wrap.appendChild(banner('warn',
-      'This file is outside the CAD workspace. Choose the Kosha folder where it belongs and choose Save here so Kosha can track it.'));
+    wrap.appendChild(banner('warn', assembly
+      ? 'This assembly is outside the CAD workspace. Choose a Kosha folder below (Save here / Check in here), or open the Assembly tab to create all items and upload the whole local assembly.'
+      : 'This file is outside the CAD workspace. Choose a Kosha folder below and click Save here (or Check in here directly).'));
   }
 
   // Save into a Kosha folder (also the way back into the workspace for a file opened from elsewhere).
   let saveButton = null;
+  let directCheckinButton = null;
   const select = folderSelect(A.folderChoice, value => {
     A.folderChoice = value;
     if (saveButton) {
       saveButton.disabled = !value;
       saveButton.title = value ? '' : 'Choose a Kosha folder first.';
     }
+    if (directCheckinButton) {
+      directCheckinButton.disabled = !value;
+      directCheckinButton.title = value ? '' : 'Choose a Kosha folder first.';
+    }
   });
   saveButton = h('button', { class: 'btn primary sm', disabled: !A.folderChoice, onclick: () => saveActiveTo(saveButton, select.value, false),
     title: A.folderChoice ? '' : 'Choose a Kosha folder first.' }, icon('upload', 15), 'Save here');
+  directCheckinButton = h('button', { class: 'btn sm', disabled: !A.folderChoice,
+    title: A.folderChoice ? 'Check in directly to this Kosha folder without moving the local file' : 'Choose a Kosha folder first.',
+    onclick: () => runHost(directCheckinButton, 'check in to folder', 'checkIn', {
+      partNumber: A.checkout.partNumber || state.partNumber || '',
+      description: A.checkout.description || state.description || '',
+      comment: A.checkout.comment || '',
+      keepCheckedOut: Boolean(A.checkout.keepCheckedOut),
+      withComponents: assembly ? Boolean(A.checkout.withComponents) : false,
+      overrideFolder: select.value,
+    }, { ok: 'Checked in to Kosha.', after: () => Promise.allSettled([refreshActive(), refreshCurrentFolder()]) }) },
+  icon('checkin', 15), 'Check in here');
   wrap.appendChild(h('div', { class: 'cad-section' },
-    h('h3', null, icon('folderPlus', 15), 'Save into a Kosha folder'),
+    h('h3', null, icon('folderPlus', 15), 'Kosha folder'),
     h('div', { class: 'cad-note' },
-      'Choose Products/…, Projects/…/MEC or another Kosha folder. The file is saved there so Kosha can track it.'),
+      'Choose Products/…, Projects/…/MEC or another Kosha folder to save or check in directly.'),
     select,
-    h('div', { class: 'cad-btns' }, saveButton)));
+    h('div', { class: 'cad-btns' }, saveButton, directCheckinButton)));
 
-  const assembly = state.kind === 'Assembly';
   const docLink = state.documentId ? h('a', { class: 'btn sm ghost', href: `#/doc/${state.documentId}` },
     icon('external', 15), 'Open in Kosha') : null;
   const actionButton = (label, iconName, method, args, ok) => h('button', { class: 'btn sm', onclick: event =>
@@ -930,6 +952,8 @@ function bulkSection() {
     onchange: event => { A.bulk.autoNumberMissing = event.target.checked; } });
   const moveFiles = h('input', { type: 'checkbox', checked: A.bulk.moveIntoWorkspace,
     onchange: event => { A.bulk.moveIntoWorkspace = event.target.checked; } });
+  const includeDrawings = h('input', { type: 'checkbox', checked: A.bulk.includeDrawings !== false,
+    onchange: event => { A.bulk.includeDrawings = event.target.checked; } });
   const comment = h('textarea', { class: 'input', placeholder: 'Comment for the uploaded files (optional)',
     'aria-label': 'Comment for the bulk upload', oninput: event => { A.bulk.comment = event.target.value; } },
   A.bulk.comment || '');
@@ -956,6 +980,7 @@ function bulkSection() {
       `Projects could not be loaded: ${A.projectsError} You can still upload without linking a project.`) : null,
     h('div', { class: 'cad-field-row' }, h('label', null, 'Part number prefix'), prefix),
     h('label', { class: 'check' }, autoNumber, 'Auto-generate missing part numbers'),
+    h('label', { class: 'check' }, includeDrawings, 'Also upload matching 2D drawings (.SLDDRW) in the same folder'),
     h('label', { class: 'check' }, moveFiles, 'Copy/save files into local workspace'),
     h('div', { class: 'cad-field-row' }, h('label', null, 'Comment'), comment),
     h('label', { class: 'check' }, keep, 'Keep the uploaded files checked out'),
@@ -1010,6 +1035,7 @@ async function bulkUpload(button) {
     partNumberPrefix: A.bulk.prefix || '',
     autoNumberMissing: Boolean(A.bulk.autoNumberMissing),
     moveIntoWorkspace: Boolean(A.bulk.moveIntoWorkspace),
+    includeDrawings: A.bulk.includeDrawings !== false,
     projectCode: A.bulk.projectCode || '',
     comment: A.bulk.comment || '',
     keepCheckedOut: Boolean(A.bulk.keepCheckedOut),
@@ -1042,20 +1068,35 @@ async function bulkUpload(button) {
 
 // ------------------------------------------------------------------ tab 3: products & projects
 
+function productsFolderId() {
+  if (!A || !A.foldersAll) return null;
+  const match = A.foldersAll.find(f => str(f.name).toLowerCase() === 'products' && f.depth <= 1)
+    || A.foldersAll.find(f => str(f.name).toLowerCase() === 'products');
+  return match ? match.id : A.rootId;
+}
+
 function renderBrowseTab() {
   const wrap = h('div', { class: 'cad-tab' });
   mount(A.ui.body, wrap);
+  const pickMode = mode => {
+    A.browse.mode = mode;
+    try { sessionStorage.setItem('kosha.addin.browseMode', mode); } catch (e) { /* ignore */ }
+    if (mode === 'products') {
+      const pid = productsFolderId();
+      if (pid) loadFolder(pid);
+    } else if (mode === 'folders' && A.rootId) {
+      loadFolder(A.rootId);
+    }
+    renderBrowseTab();
+    ensureBrowse();
+  };
   const switcher = h('div', { class: 'seg cad-seg', role: 'group', 'aria-label': 'Browse section' },
-    h('button', { 'aria-pressed': String(A.browse.mode === 'folders'), onclick: () => {
-      A.browse.mode = 'folders';
-      renderBrowseTab();
-      ensureBrowse();
-    } }, icon('kosha', 14), 'All folders'),
-    h('button', { 'aria-pressed': String(A.browse.mode === 'projects'), onclick: () => {
-      A.browse.mode = 'projects';
-      renderBrowseTab();
-      ensureBrowse();
-    } }, icon('layers', 14), 'Projects'));
+    h('button', { 'aria-pressed': String(A.browse.mode === 'products'), onclick: () => pickMode('products') },
+      icon('cube', 14), 'Products'),
+    h('button', { 'aria-pressed': String(A.browse.mode === 'projects'), onclick: () => pickMode('projects') },
+      icon('layers', 14), 'Projects'),
+    h('button', { 'aria-pressed': String(A.browse.mode === 'folders'), onclick: () => pickMode('folders') },
+      icon('kosha', 14), 'All folders'));
   const slot = h('div', { class: 'cad-browse-slot' });
   A.ui.browseSlot = slot;
   wrap.appendChild(switcher);
@@ -1073,8 +1114,9 @@ function ensureBrowse() {
   if (!A || A.disposed) return;
   if (A.browse.mode === 'projects') {
     if (A.projects === null && !A.projectsLoading) loadProjects();
-  } else if (!A.browse.contents && !A.browse.loading && A.rootId) {
-    loadFolder(A.rootId);
+  } else if (!A.browse.contents && !A.browse.loading) {
+    const startId = A.browse.mode === 'products' ? (productsFolderId() || A.rootId) : A.rootId;
+    if (startId) loadFolder(startId);
   }
 }
 
@@ -1135,20 +1177,42 @@ function renderFoldersPane(slot) {
   const newFolder = h('button', { class: 'btn sm ghost', onclick: () => createFolder(contents.folder.id),
     disabled: !can('engineer'), title: can('engineer') ? '' : 'Creating folders needs the engineer role.' },
   icon('folderPlus', 14), 'New folder');
-  const parts = [crumbs, h('div', { class: 'cad-btns' }, up, newFolder)];
+  const filterQ = str(A.browse.filter).trim().toLowerCase();
+  const filterInput = h('input', { class: 'input', type: 'search', value: A.browse.filter || '',
+    placeholder: 'Filter this folder…', 'aria-label': 'Filter folders and files in this folder',
+    oninput: event => {
+      A.browse.filter = event.target.value;
+      const needle = A.browse.filter.trim().toLowerCase();
+      for (const el of slot.querySelectorAll('[data-cad-filter]')) {
+        el.hidden = Boolean(needle) && !el.dataset.cadFilter.includes(needle);
+      }
+    } });
+  const parts = [crumbs, h('div', { class: 'cad-btns' }, up, newFolder), filterInput];
   const saveBar = folderSaveBar(path);
   if (saveBar) parts.push(saveBar);
   if ((contents.folders || []).length) {
-    parts.push(h('div', { class: 'cad-section' }, h('h3', null, icon('folder', 15), 'Folders'),
-      h('div', { class: 'cad-folder-grid' }, contents.folders.map(folder => h('button', {
-        class: 'cad-folder-row', onclick: () => loadFolder(folder.id),
-      }, icon('folder', 15), h('span', { class: 'ellipsis' }, folder.name),
-      h('span', { class: 'cnt' }, plural(folder.files || 0, 'file')))))));
+    parts.push(h('div', { class: 'cad-section' }, h('h3', null, icon('folder', 15), `Folders (${contents.folders.length})`),
+      h('div', { class: 'cad-folder-grid' }, contents.folders.map(folder => {
+        const key = str(folder.name).toLowerCase();
+        return h('button', {
+          class: 'cad-folder-row',
+          dataset: { cadFilter: key },
+          hidden: Boolean(filterQ) && !key.includes(filterQ),
+          onclick: () => { A.browse.filter = ''; loadFolder(folder.id); },
+        }, icon('folder', 15), h('span', { class: 'ellipsis' }, folder.name),
+        h('span', { class: 'cnt' }, plural(folder.files || 0, 'file')));
+      }))));
   }
   const docs = contents.documents || [];
   parts.push(h('div', { class: 'cad-section' }, h('h3', null, icon('file', 15), `Files (${docs.length})`),
     docs.length
-      ? h('div', { class: 'cad-doc-list' }, docs.map(document => renderDocRow(document, { openLabel: 'Open', insertLabel: 'Insert' })))
+      ? h('div', { class: 'cad-doc-list' }, docs.map(document => {
+        const row = renderDocRow(document, { openLabel: 'Open', insertLabel: 'Insert' });
+        const key = [document.filename, document.part_number, document.description].filter(Boolean).join(' ').toLowerCase();
+        row.dataset.cadFilter = key;
+        if (filterQ && !key.includes(filterQ)) row.hidden = true;
+        return row;
+      }))
       : h('div', { class: 'cad-note' }, 'This folder has no files yet.')));
   mount(slot, parts);
 }
@@ -1217,7 +1281,7 @@ function renderProjectDetail(slot) {
     parts.push(h('div', { class: 'cad-note' },
       'This project has no folder in Explorer yet. Add the standard project folders from the full web.'));
   }
-  const saveBar = folderSaveBar(target, { checkin: false });
+  const saveBar = folderSaveBar(target);
   if (saveBar) parts.push(saveBar);
   if (A.browse.projectFolderLoading) parts.push(loadingBox('Loading folder…'));
   else if (A.browse.projectFolderError) parts.push(banner('err', `Could not load this folder: ${A.browse.projectFolderError}`));
@@ -1348,7 +1412,7 @@ async function createFolder(parentId) {
   try {
     await post('/api/folders', parentId ? { parent_id: parentId, name } : { name });
     await loadFolders();
-    if (A.browse.mode === 'folders' && (parentId || A.rootId)) await loadFolder(parentId || A.rootId);
+    if (A.browse.mode !== 'projects' && (parentId || A.rootId)) await loadFolder(parentId || A.rootId);
     toast(`Folder ${name} created.`, 'ok');
   } catch (error) {
     toast(`Could not create the folder: ${errText(error)}`, 'err');
@@ -1628,7 +1692,7 @@ async function loadProjectFolder(id, options = {}) {
 async function refreshCurrentFolder() {
   if (!A || A.disposed) return;
   const silent = A.tab !== 'browse';
-  if (A.browse.mode === 'folders' && A.browse.folderId) {
+  if (A.browse.mode !== 'projects' && A.browse.folderId) {
     await loadFolder(A.browse.folderId, { silent });
   } else if (A.browse.mode === 'projects' && A.browse.projectFolderId) {
     await loadProjectFolder(A.browse.projectFolderId, { silent });
@@ -1666,7 +1730,14 @@ async function refreshAll(button) {
 
 export async function renderAddin(container, _m, params, { setTitle } = {}) {
   const host = window.koshaHost && typeof window.koshaHost.call === 'function' ? window.koshaHost : null;
-  const requestedTab = params && TAB_KEYS.has(params.tab) ? params.tab : (params && params.q ? 'search' : 'active');
+  let savedTab = '';
+  let savedBrowseMode = 'products';
+  try {
+    savedTab = sessionStorage.getItem('kosha.addin.tab') || '';
+    savedBrowseMode = sessionStorage.getItem('kosha.addin.browseMode') || 'products';
+  } catch (e) { /* ignore */ }
+  const requestedTab = params && TAB_KEYS.has(params.tab) ? params.tab
+    : (params && params.q ? 'search' : (TAB_KEYS.has(savedTab) ? savedTab : 'active'));
   A = {
     disposed: false,
     host,
@@ -1692,14 +1763,15 @@ export async function renderAddin(container, _m, params, { setTitle } = {}) {
     },
     bulk: {
       projectId: null, projectCode: '', targetKoshaFolder: '', prefix: '', autoNumberMissing: true,
-      moveIntoWorkspace: false, comment: '', keepCheckedOut: false, running: false, result: null,
+      includeDrawings: true, moveIntoWorkspace: false, comment: '', keepCheckedOut: false, running: false, result: null,
     },
     projects: null,
     projectsLoading: false,
     projectsError: '',
     projectsPromise: null,
     browse: {
-      mode: 'folders', loading: false, error: '', folderId: null, contents: null,
+      mode: ['products', 'projects', 'folders'].includes(savedBrowseMode) ? savedBrowseMode : 'products',
+      filter: '', loading: false, error: '', folderId: null, contents: null,
       project: null, projectLoading: false, projectError: '', projectFolderId: null,
       projectContents: null, projectFolderLoading: false, projectFolderError: '',
     },

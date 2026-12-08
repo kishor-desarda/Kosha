@@ -10,7 +10,7 @@ using SolidWorks.Interop.swconst;
 namespace Kosha.SolidWorks
 {
     /// <summary>SolidWorks answers for the shared CAD core. Called on SolidWorks' main thread only.</summary>
-    public sealed class SolidWorksHost : ICadHost, ICadHostWorkspace
+    public sealed class SolidWorksHost : ICadHost, ICadHostWorkspace, ICadHostPdf
     {
         readonly ISldWorks app;
 
@@ -63,11 +63,42 @@ namespace Kosha.SolidWorks
                 {
                     string name = Convert.ToString(n);
                     mgr.Get6(name, false, out string val, out string resolved, out bool _, out bool _);
-                    string v = string.IsNullOrEmpty(resolved) ? val : resolved;
+                    string v = ResolveSwToken(doc, string.IsNullOrEmpty(resolved) ? val : resolved);
                     if (!string.IsNullOrEmpty(v)) result[name] = v;
                 }
             }
             return result;
+        }
+
+        static string ResolveSwToken(ModelDoc2 doc, string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return "";
+            string trimmed = value.Trim();
+            string clean = trimmed.Trim('"');
+            if (clean.StartsWith("$PRP:", StringComparison.OrdinalIgnoreCase) ||
+                clean.StartsWith("$PRPSHEET:", StringComparison.OrdinalIgnoreCase))
+            {
+                int idx = clean.IndexOf(':');
+                clean = clean.Substring(idx + 1).Trim().Trim('"');
+            }
+            if (clean.Equals("SW-File Name", StringComparison.OrdinalIgnoreCase))
+            {
+                string path = doc?.GetPathName() ?? "";
+                return string.IsNullOrEmpty(path) ? (doc?.GetTitle() ?? "") : Path.GetFileNameWithoutExtension(path);
+            }
+            if (clean.Equals("SW-Author", StringComparison.OrdinalIgnoreCase))
+            {
+                try { return (doc?.SummaryInfo[(int)swSummInfoField_e.swSumInfoAuthor] ?? "").Trim(); }
+                catch (Exception) { return ""; }
+            }
+            if (clean.Equals("SW-Title", StringComparison.OrdinalIgnoreCase))
+            {
+                try { return (doc?.SummaryInfo[(int)swSummInfoField_e.swSumInfoTitle] ?? "").Trim(); }
+                catch (Exception) { return ""; }
+            }
+            if (clean.StartsWith("SW-", StringComparison.OrdinalIgnoreCase) && trimmed.StartsWith("\"") && trimmed.EndsWith("\""))
+                return "";
+            return trimmed;
         }
 
         public void WriteProperty(CadDocument doc, string name, string value)
@@ -184,6 +215,9 @@ namespace Kosha.SolidWorks
         }
 
         public byte[] ExportPreviewPng(CadDocument doc) => ExportCopy(doc, ".png");
+
+        public byte[] ExportDrawingPdf(CadDocument doc) =>
+            doc != null && doc.Kind == CadDocumentKind.Drawing ? ExportCopy(doc, ".pdf") : null;
 
         public byte[] ExportMeshStl(CadDocument doc)
         {

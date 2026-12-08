@@ -524,6 +524,54 @@ namespace Kosha.CadCore.Tests
             var kept = Directory.GetFiles(Path.Combine(root, "kept"));
             Assert.That(kept.Any(f => File.ReadAllText(f) == "my local changes"), Is.True, "the old local copy is kept");
         }
+
+        [Test]
+        public async Task CheckIn_DrawingExportsAndUploadsPdf()
+        {
+            var drw = host.Add(Ws("Products", "MX-20 Frame.slddrw"), CadDocumentKind.Drawing, "drw-bytes",
+                new Dictionary<string, string> { ["Number"] = "MX-20", ["Description"] = "FRAME" });
+            var st = await session.DescribeAsync(drw);
+            await session.CheckInAsync(st, "", "", "Initial drawing", false, false);
+
+            var stored = server.Find("Kosha/Products", "MX-20 Frame.slddrw");
+            Assert.That(stored, Is.Not.Null);
+            Assert.That(stored.DrawingPdf, Is.Not.Null);
+            Assert.That(System.Text.Encoding.ASCII.GetString(stored.DrawingPdf), Does.StartWith("%PDF-"));
+        }
+
+        [Test]
+        public async Task BulkCreateAndUploadAssembly_IncludesSiblingDrawingsAndLinksSamePartNumber()
+        {
+            var p1 = host.Add(Path.Combine(root, "legacy", "1002-001.sldprt"), CadDocumentKind.Part, "part-bytes",
+                new Dictionary<string, string> { ["Number"] = "\"SW-File Name\"", ["Description"] = "SHAFT" });
+            host.Add(Path.Combine(root, "legacy", "1002-001.SLDDRW"), CadDocumentKind.Drawing, "part-drw-bytes");
+            var asm = host.Add(Path.Combine(root, "legacy", "1002-000.sldasm"), CadDocumentKind.Assembly, "asm-bytes",
+                new Dictionary<string, string> { ["Number"] = "\"SW-File Name\"", ["Description"] = "DRIVE UNIT" });
+            host.Add(Path.Combine(root, "legacy", "1002-000.SLDDRW"), CadDocumentKind.Drawing, "asm-drw-bytes");
+            host.References[asm.Path] = new List<CadDocument> { p1 };
+
+            var outcome = await session.BulkCreateAndUploadAssemblyAsync(asm, new BulkUploadOptions
+            {
+                TargetKoshaFolder = "Products/Conveyors",
+                ProjectCode = "PRJ-26-009",
+                IncludeDrawings = true,
+            });
+
+            Assert.That(outcome.Errors, Is.Empty);
+            Assert.That(outcome.CheckedIn.Select(x => x.FileName),
+                Is.EqualTo(new[] { "1002-001.sldprt", "1002-001.SLDDRW", "1002-000.sldasm", "1002-000.SLDDRW" }));
+
+            var drw1 = server.Find("Kosha/Products/Conveyors", "1002-001.SLDDRW");
+            Assert.That(drw1, Is.Not.Null);
+            Assert.That((string)drw1.Props["part_number"], Is.EqualTo("1002-001"));
+            Assert.That((string)drw1.Props["Project"], Is.EqualTo("PRJ-26-009"));
+            Assert.That(drw1.DrawingPdf, Is.Not.Null);
+
+            var drwAsm = server.Find("Kosha/Products/Conveyors", "1002-000.SLDDRW");
+            Assert.That(drwAsm, Is.Not.Null);
+            Assert.That((string)drwAsm.Props["part_number"], Is.EqualTo("1002-000"));
+            Assert.That(drwAsm.DrawingPdf, Is.Not.Null);
+        }
     }
 
     public class SettingsAndRulesTests
@@ -573,6 +621,8 @@ namespace Kosha.CadCore.Tests
 
         [TestCase("PartNo", "mx-1-2", "x.sldprt", ExpectedResult = "MX-1-2")]
         [TestCase("PART_NO", "SC-300-021", "x.dwg", ExpectedResult = "SC-300-021")]
+        [TestCase("Number", "\"SW-File Name\"", "1002-0002-000-00-000.SLDASM", ExpectedResult = "1002-0002-000-00-000")]
+        [TestCase("Number", "$PRP:\"SW-File Name\"", "CP-80-014 Bracket.sldprt", ExpectedResult = "CP-80-014")]
         [TestCase(null, null, "CP-80-014 Inlet Flange.dwg", ExpectedResult = "CP-80-014")]
         [TestCase(null, null, "notes.dwg", ExpectedResult = "")]
         public string PartNumberRules(string key, string value, string file)

@@ -763,9 +763,11 @@ def addin_checkin(req: Req):
     preview = None
     if req.files.get("preview"):
         preview = ("png", req.files["preview"][0].file.read())
-    mesh = None
-    if req.files.get("mesh"):
-        mesh = ("stl", req.files["mesh"][0].file.read())
+    viewer = None
+    if req.files.get("pdf"):
+        viewer = ("pdf", req.files["pdf"][0].file.read())
+    elif req.files.get("mesh"):
+        viewer = ("stl", req.files["mesh"][0].file.read())
     structure = None
     if req.b("structure"):
         try:
@@ -780,7 +782,7 @@ def addin_checkin(req: Req):
     if req.b("configuration"):
         extra_meta["configuration"] = req.b("configuration")
     d = lifecycle.checkin(req.user, fid, f.filename, f.file, req.b("comment") or "",
-                         as_bool(req.b("keep_checked_out")), props, preview, mesh, extra_meta)
+                         as_bool(req.b("keep_checked_out")), props, preview, viewer, extra_meta)
     out = lifecycle.doc_summary(d, lifecycle.user_names())
     if mapped["project_code"]:      # the file names its project: keep the file and its part with that project
         pid = db.scalar("SELECT p.id FROM projects p WHERE p.code_key = ?" + access.scope().projects(),
@@ -792,7 +794,10 @@ def addin_checkin(req: Req):
     if structure and d["doc_type"] == "assembly" and d["item_id"]:
         b = db.one("SELECT state FROM boms WHERE item_id = ? AND revision = ?", (d["item_id"], d["revision"]))
         if not b or b["state"] != "released":
-            out["bom"] = boms.generate_from_document(req.user, d["id"])
+            try:
+                out["bom"] = boms.generate_from_document(req.user, d["id"])
+            except Exception as e:
+                out["bom_warning"] = getattr(e, "message", str(e))
     out["writeback"] = cad_props.writeback_for_document(d["id"])
     return out
 

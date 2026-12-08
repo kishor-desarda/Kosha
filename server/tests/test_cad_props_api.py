@@ -143,3 +143,79 @@ def test_patch_item_props_merge_update_and_delete(ctx):
                         {"props": {"OnlyOne": "1", "Empty": ""}, "replace_props": True})["item"]
     assert replaced["props"] == {"OnlyOne": "1"}
     assert eng.call("GET", f"/api/items/{item_id}")["item"]["props"] == {"OnlyOne": "1"}
+
+
+def test_unresolved_sw_tokens_fall_back_to_filename(ctx):
+    eng = ctx["eng"]
+    checked = eng.call(
+        "POST",
+        "/api/addin/checkin",
+        files={"file": ("1002-0002-001.SLDPRT", b"sw-part-unresolved-token")},
+        fields={
+            "folder": "Kosha/CAD",
+            "props": json.dumps({
+                "Number": '"SW-File Name"',
+                "DrawnBy": '"SW-Author"',
+                "PartType": "ASSEMBLY",
+                "Description": "FRAME WELDMENT",
+            }),
+        },
+    )
+    assert checked["part_number"] == "1002-0002-001"
+    item = eng.call("GET", f"/api/items/{checked['item_id']}")["item"]
+    assert item["make_buy"] == "make"
+    assert "DrawnBy" not in item["props"]
+
+
+def test_drawing_checkin_with_pdf_viewer_links_item_and_stamps_on_release(kosha, ctx):
+    import io
+    eng = ctx["eng"]
+    appr = kosha.add_user("cad-drw-appr", "approver", full_name="Approver Example")
+    part = eng.call(
+        "POST",
+        "/api/addin/checkin",
+        files={"file": ("DRW-200-001.SLDPRT", b"sw-part-for-drawing")},
+        fields={"folder": "Kosha/CAD", "props": json.dumps({
+            "Number": "DRW-200-001", "Description": "SHAFT", "Material": "S355J2",
+        })},
+    )
+
+    try:
+        import pypdfium2 as pdfium
+        pdf = pdfium.PdfDocument.new()
+        pdf.new_page(842, 595)
+        buf = io.BytesIO()
+        pdf.save(buf)
+        pdf_bytes = buf.getvalue()
+        has_pdfium = True
+    except ImportError:
+        pdf_bytes = b"%PDF-1.4\n%minimal\n"
+        has_pdfium = False
+
+    drw = eng.call(
+        "POST",
+        "/api/addin/checkin",
+        files={
+            "file": ("DRW-200-001.SLDDRW", b"sw-drawing-bytes"),
+            "preview": ("preview.png", b"\x89PNG\r\n\x1a\nfake"),
+            "pdf": ("drawing.pdf", pdf_bytes),
+        },
+        fields={"folder": "Kosha/CAD", "props": json.dumps({
+            "Number": "DRW-200-001", "Description": "SHAFT", "Material": "S355J2",
+        })},
+    )
+    assert drw["item_id"] == part["item_id"]
+    det = eng.call("GET", f"/api/documents/{drw['id']}")
+    assert det["viewer_kind"] == "pdf"
+    assert det["preview_kind"] == "png"
+
+    appr.call("POST", f"/api/documents/{drw['id']}/state", {"to": "released", "reason": "initial release"})
+    outs = {o["kind"]: o for o in eng.call("GET", f"/api/documents/{drw['id']}/outputs")["outputs"]}
+    assert "released_pdf" in outs
+    assert outs["released_pdf"]["filename"] == "DRW-200-001 Rev A.pdf"
+    if has_pdfium:
+        assert outs["released_pdf"]["status"] == "ok"
+        stamped, ctype = eng.call("GET", f"/api/outputs/{outs['released_pdf']['id']}/file", raw=True)
+        assert ctype == "application/pdf"
+        text = pdfium.PdfDocument(stamped)[0].get_textpage().get_text_range()
+        assert "Released — Rev A" in text and "Approver Example" in text

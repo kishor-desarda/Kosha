@@ -80,6 +80,7 @@ namespace Kosha.Client
         public List<StructureLine> Structure { get; set; }
         public byte[] PreviewPng { get; set; }
         public byte[] MeshStl { get; set; }
+        public byte[] DrawingPdf { get; set; }
         public string Comment { get; set; } = "";
         public bool KeepCheckedOut { get; set; }
         public string Configuration { get; set; } = "";

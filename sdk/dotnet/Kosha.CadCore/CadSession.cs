@@ -126,6 +126,8 @@ namespace Kosha.CadCore
         public string ProjectCode { get; set; } = "";
         public string Comment { get; set; } = "";
         public bool KeepCheckedOut { get; set; }
+        /// <summary>Also look for matching 2D drawings (e.g. .SLDDRW) beside each part/assembly and link them to the same item.</summary>
+        public bool IncludeDrawings { get; set; } = true;
         /// <summary>Changes for individual files, keyed by full path or file name, case-insensitively.</summary>
         public Dictionary<string, BulkItemOverride> Overrides { get; set; } =
             new Dictionary<string, BulkItemOverride>(StringComparer.OrdinalIgnoreCase);
@@ -427,14 +429,16 @@ namespace Kosha.CadCore
                 string lower = k.ToLowerInvariant();
                 if (v.Length > 0 && !props.ContainsKey(lower)) props[lower] = v;
             }
+            var pdfHost = host as ICadHostPdf;
             var request = new CheckinRequest
             {
                 Folder = folder,
                 FileName = doc.FileName,
                 File = host.ReadFileBytes(doc),
                 Properties = props,
-                PreviewPng = isActive ? host.ExportPreviewPng(doc) : null,
+                PreviewPng = isActive || doc.Kind == CadDocumentKind.Drawing ? host.ExportPreviewPng(doc) : null,
                 MeshStl = settings.ExportMesh && doc.Kind != CadDocumentKind.Drawing ? host.ExportMeshStl(doc) : null,
+                DrawingPdf = doc.Kind == CadDocumentKind.Drawing && pdfHost != null ? pdfHost.ExportDrawingPdf(doc) : null,
                 Comment = comment ?? "",
                 KeepCheckedOut = isActive && keep,
                 Configuration = host.ActiveConfiguration(doc) ?? "",
@@ -674,6 +678,7 @@ namespace Kosha.CadCore
             opts = opts ?? new BulkUploadOptions();
             string targetFolder = NormalizeKoshaFolder(opts.TargetKoshaFolder);
             var workspaceHost = host as ICadHostWorkspace;
+            var seenDrawings = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var d in TreeDocuments(doc))
             {
@@ -749,12 +754,132 @@ namespace Kosha.CadCore
                         Folder = folder,
                         DocId = result.Id,
                     });
+
+                    if (opts.IncludeDrawings && d.Kind != CadDocumentKind.Drawing)
+                    {
+                        string drwPath = FindSiblingDrawing(d.Path);
+                        if (!string.IsNullOrEmpty(drwPath) && seenDrawings.Add(drwPath))
+                        {
+                            string desc3d = over != null && !string.IsNullOrWhiteSpace(over.Description)
+                                ? over.Description.Trim()
+                                : PartNumbers.DescriptionOf(props, d.Path);
+                            await CheckInSiblingDrawingAsync(drwPath, folder, pn, desc3d, opts, outcome);
+                        }
+                    }
                 }
                 catch (KoshaException ex) { outcome.Errors.Add(d.FileName + ": " + ex.Message); }
                 catch (IOException ex) { outcome.Errors.Add(d.FileName + ": " + ex.Message); }
                 catch (UnauthorizedAccessException ex) { outcome.Errors.Add(d.FileName + ": " + ex.Message); }
             }
             return outcome;
+        }
+
+        async Task CheckInSiblingDrawingAsync(string drwPath, string folder, string partNumber, string fallbackDescription,
+                                              BulkUploadOptions opts, BulkUploadOutcome outcome)
+        {
+            string drwName = Path.GetFileName(drwPath);
+            try
+            {
+                string localPath = drwPath;
+                if (opts.MoveIntoWorkspace && settings.KoshaFolderFor(drwPath) == null)
+                {
+                    string dest = settings.LocalPathFor(folder, drwName);
+                    if (!string.IsNullOrEmpty(dest))
+                    {
+                        string dir = Path.GetDirectoryName(dest);
+                        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                        if (!string.Equals(drwPath, dest, StringComparison.OrdinalIgnoreCase))
+                            File.Copy(drwPath, dest, overwrite: true);
+                        localPath = dest;
+                    }
+                }
+
+                CadDocument opened = null;
+                try { opened = host.Open(localPath, CadDocumentKind.Drawing); }
+                catch (Exception) { opened = null; }
+
+                try
+                {
+                    var drwProps = new Dictionary<string, string>();
+                    if (opened != null)
+                    {
+                        var raw = host.ReadProperties(opened) ?? new Dictionary<string, string>();
+                        foreach (var kv in raw)
+                            if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                                drwProps[kv.Key] = kv.Value.Trim();
+                    }
+                    if (!string.IsNullOrWhiteSpace(partNumber))
+                        drwProps["part_number"] = partNumber;
+                    if (!HasProperty(drwProps, "description") && !string.IsNullOrWhiteSpace(fallbackDescription))
+                        drwProps["description"] = fallbackDescription;
+                    if (!string.IsNullOrWhiteSpace(opts.ProjectCode) && !HasProperty(drwProps, "Project"))
+                        drwProps["Project"] = opts.ProjectCode.Trim();
+
+                    var pdfHost = host as ICadHostPdf;
+                    byte[] fileBytes = opened != null ? host.ReadFileBytes(opened) : File.ReadAllBytes(localPath);
+                    byte[] previewPng = opened != null ? host.ExportPreviewPng(opened) : null;
+                    byte[] drawingPdf = opened != null && pdfHost != null ? pdfHost.ExportDrawingPdf(opened) : null;
+
+                    var req = new CheckinRequest
+                    {
+                        Folder = folder,
+                        FileName = drwName,
+                        File = fileBytes,
+                        Properties = drwProps,
+                        PreviewPng = previewPng,
+                        DrawingPdf = drawingPdf,
+                        Comment = opts.Comment ?? "",
+                        KeepCheckedOut = false,
+                        Source = host.ProgramName,
+                    };
+                    var drwResult = await api.CheckInAsync(req);
+                    if (drwResult != null)
+                    {
+                        LocalFiles.SetReadOnly(localPath, true);
+                        outcome.CheckedIn.Add(new BulkUploadItem
+                        {
+                            FileName = string.IsNullOrEmpty(drwResult.FileName) ? drwName : drwResult.FileName,
+                            PartNumber = partNumber,
+                            Folder = folder,
+                            DocId = drwResult.Id,
+                        });
+                    }
+                }
+                finally
+                {
+                    if (opened != null)
+                    {
+                        try { host.Close(opened); } catch (Exception) { }
+                    }
+                }
+            }
+            catch (KoshaException ex) { outcome.Errors.Add(drwName + ": " + ex.Message); }
+            catch (IOException ex) { outcome.Errors.Add(drwName + ": " + ex.Message); }
+            catch (UnauthorizedAccessException ex) { outcome.Errors.Add(drwName + ": " + ex.Message); }
+        }
+
+        static readonly string[] SiblingDrawingExtensions = { ".slddrw", ".drw", ".dwg", ".dxf" };
+
+        static string FindSiblingDrawing(string modelPath)
+        {
+            if (string.IsNullOrWhiteSpace(modelPath)) return null;
+            string dir = Path.GetDirectoryName(modelPath);
+            string stem = Path.GetFileNameWithoutExtension(modelPath);
+            if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(stem) || !Directory.Exists(dir)) return null;
+            try
+            {
+                var files = Directory.GetFiles(dir);
+                foreach (var ext in SiblingDrawingExtensions)
+                {
+                    string wanted = stem + ext;
+                    foreach (var f in files)
+                        if (string.Equals(Path.GetFileName(f), wanted, StringComparison.OrdinalIgnoreCase))
+                            return f;
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            return null;
         }
 
         /// <summary>Saves the open document through the CAD program into the local folder that mirrors Kosha's folder.</summary>

@@ -746,14 +746,34 @@ dialog.palette { width: min(640px, 94vw); margin-top: 12vh; }
 
 /* ------------------------------------------------------------ CAD Task Pane (#/addin, WebView2) */
 /* The pane is 320–450 px wide: the rail, top bar and pinned strip are removed and every control is compact. */
-.cad-pane .app { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.cad-embed-bar { display: none; }
+.cad-pane .app,
+.cad-embedded .app { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
 .cad-pane .rail,
 .cad-pane .topbar,
 .cad-pane .pin-strip,
-.cad-pane #pin-strip { display: none; }
+.cad-pane #pin-strip,
+.cad-embedded .rail,
+.cad-embedded .topbar,
+.cad-embedded .pin-strip,
+.cad-embedded #pin-strip { display: none; }
+.cad-embedded .cad-embed-bar {
+  display: flex; align-items: center; gap: 3px; flex: none; overflow-x: auto;
+  padding: 5px 8px; background: var(--panel); border-bottom: 1px solid var(--line);
+}
+.cad-embedded .cad-embed-bar .btn { min-height: 28px; padding: 0 7px; font-size: 12px; flex: none; }
 .cad-pane .page { overflow: hidden; }
-.cad-pane .page-pad { padding: 10px;max-width: none; }
+.cad-embedded .page { overflow: auto; }
+.cad-pane .page-pad,
+.cad-embedded .page-pad { padding: 10px 12px 24px; max-width: none; }
 .cad-pane .route-view { height: 100%; min-height: 0; }
+.cad-embedded .route-view { min-height: 0; }
+.cad-embedded .split,
+.cad-embedded .doc-layout,
+.cad-embedded .item-grid,
+.cad-embedded .proj-workspace { display: flex; flex-direction: column; gap: 10px; }
+.cad-embedded .tbl-wrap,
+.cad-embedded table { max-width: 100%; overflow-x: auto; }
 
 .cad-page { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--bg); }
 .cad-head { flex: none; display: flex; flex-direction: column; gap: 3px; padding: 7px 10px 5px; background: var(--panel); border-bottom: 1px solid var(--line); }
@@ -764,7 +784,6 @@ dialog.palette { width: min(640px, 94vw); margin-top: 12vh; }
 .cad-head-actions { display: inline-flex; align-items: center; gap: 2px; flex: none; margin-left: auto; }
 .cad-head-actions .btn.icon { width: 30px; min-height: 30px; }
 .cad-head-actions .btn.sm { min-height: 30px; font-size: 12px; padding: 0 7px; }
-.cad-open-full span { display: none; }
 .cad-workspace { overflow: hidden; color: var(--muted); font-size: 11px; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }
 .cad-notices:empty { display: none; }
 .cad-notices .banner { margin: 6px 10px 0; }

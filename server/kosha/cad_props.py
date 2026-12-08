@@ -40,6 +40,9 @@ DEFAULT_MAP = {
     "make_buy_values": {
         "manufactured": "make",
         "make": "make",
+        "assembly": "make",
+        "subassembly": "make",
+        "weldment": "make",
         "inhouse": "make",
         "in-house": "make",
         "fabricated": "make",
@@ -147,6 +150,12 @@ def save_config(user_id: int, data: dict) -> dict:
     return cleaned
 
 
+def _is_unresolved_cad_token(val: str) -> bool:
+    s = val.strip()
+    u = s.upper().strip('"')
+    return (s.startswith('"') and s.endswith('"') and u.startswith("SW-")) or u.startswith("$PRP:") or u.startswith("$PRPSHEET:")
+
+
 def map_cad_properties(raw: dict) -> dict:
     """Split CAD custom properties into the part's standard fields and the properties Kosha keeps as they are.
 
@@ -165,7 +174,7 @@ def map_cad_properties(raw: dict) -> dict:
         if not key or value is None:
             continue
         text = value.strip() if isinstance(value, str) else str(value).strip()
-        if not text:
+        if not text or _is_unresolved_cad_token(text):
             continue
         target = standard_map.get(key.lower())
         if not target:

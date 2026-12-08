@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
@@ -21,6 +22,10 @@ namespace Kosha.CadCore.UI
     /// </summary>
     public sealed class KoshaWebTaskPane : UserControl, IUserPrompts
     {
+        const int WS_CLIPCHILDREN = 0x02000000;
+        const int WM_MOVE = 0x0003;
+        const int WM_WINDOWPOSCHANGED = 0x0047;
+
         readonly ICadHost host;
         readonly ITokenProtector protector;
         readonly string settingsFile;
@@ -28,15 +33,32 @@ namespace Kosha.CadCore.UI
         readonly KoshaApiClient api;
         readonly CadSession session;
 
-        readonly Panel topBar = new Panel { Dock = DockStyle.Top, Height = 30, Padding = new Padding(4, 3, 4, 3) };
-        readonly Label statusLbl = new Label { AutoSize = false, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
-        readonly Button reloadBtn = new Button { Text = "Reload", Dock = DockStyle.Right, Width = 58 };
-        readonly Button cfgBtn = new Button { Text = "Server…", Dock = DockStyle.Right, Width = 64 };
-        readonly WebView2 webView = new WebView2 { Dock = DockStyle.Fill };
+        readonly Panel topBar = new Panel { Dock = DockStyle.Top, Height = 30, Padding = new Padding(2, 3, 4, 3) };
+        readonly Button backBtn = new Button { Text = "←", Dock = DockStyle.Left, Width = 28, Enabled = false };
+        readonly Button fwdBtn = new Button { Text = "→", Dock = DockStyle.Left, Width = 28, Enabled = false };
+        readonly Button cadBtn = new Button { Text = "CAD", Dock = DockStyle.Left, Width = 42 };
+        readonly Label statusLbl = new Label { AutoSize = false, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(4, 0, 4, 0) };
+        readonly Button extBtn = new Button { Text = "↗", Dock = DockStyle.Right, Width = 28 };
+        readonly Button reloadBtn = new Button { Text = "↻", Dock = DockStyle.Right, Width = 28 };
+        readonly Button cfgBtn = new Button { Text = "⚙", Dock = DockStyle.Right, Width = 28 };
+        readonly Panel webHost = new Panel { Dock = DockStyle.Fill };
+        readonly WebView2 webView = new WebView2();
+        readonly Timer resizeTimer = new Timer { Interval = 45 };
+        readonly ToolTip tips = new ToolTip();
 
         bool webReady;
         bool initialized;
         KoshaTaskPane fallbackPane;
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                cp.Style |= WS_CLIPCHILDREN;
+                return cp;
+            }
+        }
 
         public KoshaWebTaskPane(ICadHost host, string settingsFile = null, ITokenProtector protector = null)
         {
@@ -47,21 +69,125 @@ namespace Kosha.CadCore.UI
             api = new KoshaApiClient(settings);
             session = new CadSession(host, api, settings, this);
 
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
             Font = new Font("Segoe UI", 8.5f);
-            BackColor = host.Theme == CadTheme.Dark ? Color.FromArgb(37, 41, 46) : Color.White;
-            ForeColor = host.Theme == CadTheme.Dark ? Color.FromArgb(232, 234, 237) : Color.FromArgb(22, 25, 29);
+            bool dark = host.Theme == CadTheme.Dark;
+            BackColor = dark ? Color.FromArgb(37, 41, 46) : Color.FromArgb(243, 244, 241);
+            ForeColor = dark ? Color.FromArgb(232, 234, 237) : Color.FromArgb(22, 25, 29);
+            // Leave a 5px native WinForms edge on the left so SolidWorks' Task Pane resize splitter
+            // is easy to grab without Chromium's child HWND stealing WM_NCHITTEST.
+            Padding = new Padding(5, 0, 0, 0);
 
-            statusLbl.Text = "Kosha · " + (string.IsNullOrWhiteSpace(settings.ServerUrl) ? "Not configured" : settings.ServerUrl);
-            reloadBtn.Click += (s, e) => NavigateToAddin();
+            webHost.BackColor = BackColor;
+            webView.DefaultBackgroundColor = BackColor;
+            webView.Location = Point.Empty;
+            webView.Size = new Size(Math.Max(1, webHost.ClientSize.Width), Math.Max(1, webHost.ClientSize.Height));
+            webHost.Controls.Add(webView);
+            webHost.SizeChanged += (s, e) => ScheduleWebViewResize();
+            resizeTimer.Tick += (s, e) =>
+            {
+                resizeTimer.Stop();
+                SyncWebViewBounds();
+            };
+
+            StyleBarButton(backBtn, dark);
+            StyleBarButton(fwdBtn, dark);
+            StyleBarButton(cadBtn, dark);
+            StyleBarButton(extBtn, dark);
+            StyleBarButton(reloadBtn, dark);
+            StyleBarButton(cfgBtn, dark);
+
+            tips.SetToolTip(backBtn, "Back");
+            tips.SetToolTip(fwdBtn, "Forward");
+            tips.SetToolTip(cadBtn, "Return to CAD Task Pane (Active / Assembly / Browse)");
+            tips.SetToolTip(extBtn, "Open current page in web browser");
+            tips.SetToolTip(reloadBtn, "Reload page");
+            tips.SetToolTip(cfgBtn, "Server URL & workspace folder");
+
+            statusLbl.Text = string.IsNullOrWhiteSpace(settings.ServerUrl) ? "Kosha · Not configured" : settings.ServerUrl;
+            backBtn.Click += (s, e) => { if (webReady && webView.CoreWebView2?.CanGoBack == true) webView.CoreWebView2.GoBack(); };
+            fwdBtn.Click += (s, e) => { if (webReady && webView.CoreWebView2?.CanGoForward == true) webView.CoreWebView2.GoForward(); };
+            cadBtn.Click += (s, e) => NavigateToAddin();
+            extBtn.Click += (s, e) => OpenExternalUrl(webReady && webView.CoreWebView2 != null ? webView.CoreWebView2.Source : settings.ServerUrl);
+            reloadBtn.Click += (s, e) =>
+            {
+                if (webReady && webView.CoreWebView2 != null && !string.IsNullOrWhiteSpace(webView.CoreWebView2.Source))
+                    webView.CoreWebView2.Reload();
+                else
+                    NavigateToAddin();
+            };
             cfgBtn.Click += (s, e) => OpenConnectionDialog();
 
+            // WinForms Dock order: add Fill first, then Left/Right controls in reverse visual order.
             topBar.Controls.Add(statusLbl);
+            topBar.Controls.Add(cadBtn);
+            topBar.Controls.Add(fwdBtn);
+            topBar.Controls.Add(backBtn);
+            topBar.Controls.Add(extBtn);
             topBar.Controls.Add(reloadBtn);
             topBar.Controls.Add(cfgBtn);
 
-            Controls.Add(webView);
+            Controls.Add(webHost);
             Controls.Add(topBar);
             HandleCreated += (s, e) => { if (!initialized) _ = InitWebViewAsync(); };
+        }
+
+        static void StyleBarButton(Button btn, bool dark)
+        {
+            btn.FlatStyle = FlatStyle.Flat;
+            btn.FlatAppearance.BorderSize = 0;
+            btn.FlatAppearance.MouseOverBackColor = dark ? Color.FromArgb(56, 62, 70) : Color.FromArgb(224, 228, 232);
+            btn.BackColor = Color.Transparent;
+            btn.Cursor = Cursors.Hand;
+            btn.TabStop = false;
+        }
+
+        void ScheduleWebViewResize()
+        {
+            if (IsDisposed) return;
+            resizeTimer.Stop();
+            resizeTimer.Start();
+        }
+
+        void SyncWebViewBounds()
+        {
+            if (IsDisposed || webHost.IsDisposed || webView.IsDisposed) return;
+            int w = Math.Max(1, webHost.ClientSize.Width);
+            int h = Math.Max(1, webHost.ClientSize.Height);
+            if (webView.Width != w || webView.Height != h || webView.Left != 0 || webView.Top != 0)
+                webView.SetBounds(0, 0, w, h);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            if ((m.Msg == WM_MOVE || m.Msg == WM_WINDOWPOSCHANGED) && !IsDisposed)
+                ScheduleWebViewResize();
+        }
+
+        void UpdateNavButtons()
+        {
+            if (IsDisposed || !webReady || webView.CoreWebView2 == null) return;
+            try
+            {
+                backBtn.Enabled = webView.CoreWebView2.CanGoBack;
+                fwdBtn.Enabled = webView.CoreWebView2.CanGoForward;
+            }
+            catch (Exception) { }
+        }
+
+        static void OpenExternalUrl(string url)
+        {
+            string target = (url ?? "").Trim();
+            if (string.IsNullOrEmpty(target)) return;
+            if (!target.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+                !target.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                return;
+            try
+            {
+                Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
+            }
+            catch (Exception) { }
         }
 
         public CadSession Session => session;
@@ -103,7 +229,10 @@ namespace Kosha.CadCore.UI
 
                 await core.AddScriptToExecuteOnDocumentCreatedAsync(BuildHostShimScript());
                 core.WebMessageReceived += OnWebMessageReceived;
+                core.HistoryChanged += (s, e) => UpdateNavButtons();
+                core.NavigationCompleted += (s, e) => UpdateNavButtons();
                 webReady = true;
+                SyncWebViewBounds();
                 NavigateToAddin();
             }
             catch (Exception ex)
@@ -117,8 +246,9 @@ namespace Kosha.CadCore.UI
             if (fallbackPane != null) return;
             try
             {
-                Controls.Remove(webView);
+                Controls.Remove(webHost);
                 Controls.Remove(topBar);
+                Padding = Padding.Empty;
                 fallbackPane = new KoshaTaskPane(host, settingsFile, protector) { Dock = DockStyle.Fill };
                 Controls.Add(fallbackPane);
                 fallbackPane.RefreshStatus();
@@ -417,6 +547,7 @@ namespace Kosha.CadCore.UI
                         ProjectCode = p.Value<string>("projectCode") ?? "",
                         Comment = p.Value<string>("comment") ?? "",
                         KeepCheckedOut = p.Value<bool?>("keepCheckedOut") ?? false,
+                        IncludeDrawings = p.Value<bool?>("includeDrawings") ?? true,
                     };
                     if (p["overrides"] is JObject ovObj)
                     {
@@ -456,12 +587,19 @@ namespace Kosha.CadCore.UI
                 {
                     int docId = p.Value<int>("documentId");
                     string folder = p.Value<string>("koshaFolder") ?? "Kosha";
-                    string fileName = p.Value<string>("fileName") ?? "";
+                    string fileName = p.Value<string>("fileName") ?? p.Value<string>("filename") ?? "";
                     string sha = p.Value<string>("expectedSha") ?? "";
                     bool insert = p.Value<bool?>("insert") ?? false;
                     var kind = KindFromFileName(fileName, p.Value<string>("kind"));
                     string localPath = await session.OpenOrInsertFromKoshaAsync(docId, folder, fileName, sha, kind, insert);
                     return new { localPath, action = insert ? "inserted" : "opened" };
+                }
+
+                case "openExternal":
+                {
+                    string url = p.Value<string>("url") ?? settings.ServerUrl ?? "";
+                    OpenExternalUrl(url);
+                    return new { ok = true };
                 }
 
                 default:
@@ -580,6 +718,9 @@ namespace Kosha.CadCore.UI
         {
             if (disposing)
             {
+                resizeTimer.Stop();
+                resizeTimer.Dispose();
+                tips.Dispose();
                 webView.Dispose();
                 fallbackPane?.Dispose();
                 api.Dispose();

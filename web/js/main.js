@@ -162,8 +162,20 @@ function buildShell() {
       icon('command', 16), t('top.go_to', 'Go to'), h('span', { class: 'kbd' }, 'Ctrl K')),
     h('button', { class: 'btn ghost icon', id: 'help-btn', 'aria-label': t('top.help', 'Help for this screen (F1)'), title: t('top.help', 'Help for this screen (F1)'), onclick: () => helpDialog(currentKey) }, icon('help', 18)),
     notificationBell(), avatar);
+  const embedBar = h('nav', { class: 'cad-embed-bar', 'aria-label': 'CAD pane navigation' },
+    h('button', { class: 'btn ghost sm', title: 'Back', onclick: () => history.back() }, icon('back', 14), 'Back'),
+    h('a', { class: 'btn primary sm', href: '#/addin?pane=1', title: 'Return to Active CAD & Assembly tools' }, icon('cube', 14), 'CAD'),
+    h('a', { class: 'btn ghost sm', href: '#/files' }, 'Files'),
+    h('a', { class: 'btn ghost sm', href: '#/projects' }, 'Projects'),
+    h('a', { class: 'btn ghost sm', href: '#/boms' }, 'BOMs'),
+    h('a', { class: 'btn ghost sm', href: '#/search' }, icon('search', 14)),
+    h('span', { class: 'spacer' }),
+    h('button', { class: 'btn ghost sm', title: 'Open this page in your web browser', onclick: () => {
+      if (window.koshaHost?.call) window.koshaHost.call('openExternal', { url: location.href }).catch(() => {});
+      else window.open(location.href, '_blank', 'noopener');
+    } }, icon('external', 14)));
   const page = h('main', { class: 'page', id: 'page', tabindex: '-1' });
-  const app = h('div', { class: 'app' }, rail, h('div', { class: 'main' }, top, page, pinStrip()));
+  const app = h('div', { class: 'app' }, rail, h('div', { class: 'main' }, embedBar, top, page, pinStrip()));
   mount(root, app);
   shell = { links, titleEl, page, modeBtns, q };
   setMode(S.mode, false);
@@ -278,7 +290,11 @@ function signedIn(r) {
   applyTheme(currentTheme());
   localStorage.setItem('kosha.token', r.token);
   shell = null;
-  location.hash = store('lastRoute') && store('lastRoute') !== '#/login' && !isVendor() ? store('lastRoute') : homeRoute();
+  if (window.koshaHost?.isCadPane) {
+    location.hash = '#/addin?pane=1';
+  } else {
+    location.hash = store('lastRoute') && store('lastRoute') !== '#/login' && !isVendor() ? store('lastRoute') : homeRoute();
+  }
   route();
 }
 
@@ -355,9 +371,13 @@ async function route() {
   closeViewer();
   document.querySelectorAll('dialog[open]').forEach(d => { d.close(); d.remove(); });
   const hash = location.hash || '#/home';
-  // The WebView2 Task Pane gets the compact layout: no rail, no top bar, no pinned strip.
-  const cadPane = hash.split('?')[0] === '#/addin' || hash.includes('pane=1') || Boolean(window.koshaHost?.isCadPane);
-  document.body.classList.toggle('cad-pane', cadPane);
+  // The WebView2 Task Pane gets two clean modes:
+  //  - .cad-pane on #/addin (the compact 4-tab CAD workbench)
+  //  - .cad-embedded on every other Kosha page opened inside WebView2 (scrollable + sticky Back/CAD nav bar)
+  const isAddinRoute = hash.split('?')[0] === '#/addin';
+  const inCadHost = Boolean(window.koshaHost?.isCadPane);
+  document.body.classList.toggle('cad-pane', isAddinRoute);
+  document.body.classList.toggle('cad-embedded', !isAddinRoute && inCadHost);
   if (await returnFromSso(hash)) return;
   if (hash.startsWith('#/share/')) {          // a share link opened by someone outside the company: no sign-in
     shell = null;

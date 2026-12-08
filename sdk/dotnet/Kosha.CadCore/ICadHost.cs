@@ -96,4 +96,14 @@ namespace Kosha.CadCore
         /// <summary>Inserts an existing file as a component of the active assembly; true when it was inserted.</summary>
         bool InsertComponent(string path);
     }
+
+    /// <summary>
+    /// Optional capability for CAD hosts that can export a 2D drawing directly to PDF at check-in so Kosha
+    /// can display it in the web viewer and produce a stamped PDF automatically on release.
+    /// </summary>
+    public interface ICadHostPdf
+    {
+        /// <summary>Exports a 2D drawing document to PDF bytes; returns null when unsupported or failed.</summary>
+        byte[] ExportDrawingPdf(CadDocument doc);
+    }
 }

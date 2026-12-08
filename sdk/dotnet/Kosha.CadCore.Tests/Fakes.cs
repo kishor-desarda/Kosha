@@ -15,7 +15,7 @@ using Newtonsoft.Json.Linq;
 namespace Kosha.CadCore.Tests
 {
     /// <summary>A CAD program in memory: documents are real files in a temporary workspace.</summary>
-    public sealed class FakeCadHost : ICadHost, ICadHostWorkspace
+    public sealed class FakeCadHost : ICadHost, ICadHostWorkspace, ICadHostPdf
     {
         public readonly Dictionary<string, Dictionary<string, string>> Props = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
         public readonly Dictionary<string, List<CadDocument>> References = new Dictionary<string, List<CadDocument>>(StringComparer.OrdinalIgnoreCase);
@@ -74,6 +74,8 @@ namespace Kosha.CadCore.Tests
 
         public byte[] ExportPreviewPng(CadDocument doc) => new byte[] { 0x89, 0x50, 0x4E, 0x47 };
         public byte[] ExportMeshStl(CadDocument doc) => Encoding.ASCII.GetBytes("solid x\nendsolid x\n");
+        public byte[] ExportDrawingPdf(CadDocument doc) =>
+            doc != null && doc.Kind == CadDocumentKind.Drawing ? Encoding.ASCII.GetBytes("%PDF-1.4\n%fake\n") : null;
         public byte[] ReadFileBytes(CadDocument doc) => File.ReadAllBytes(doc.Path);
 
         public void Close(CadDocument doc) => Log.Add("close " + doc.FileName);
@@ -119,6 +121,7 @@ namespace Kosha.CadCore.Tests
         {
             public int Id; public string Folder; public string FileName; public string Revision = "A"; public int Version = 1;
             public int? CheckedOutBy; public byte[] Content; public string State = "in_work"; public JObject Props; public JToken Structure;
+            public byte[] DrawingPdf;
             public string Source;
         }
 
@@ -220,13 +223,14 @@ namespace Kosha.CadCore.Tests
                     var props = JObject.Parse(form["props"].Text);
                     // like the server: the same content without properties, preview or mesh makes no new version
                     bool unchanged = doc != null && Sha(doc.Content) == Sha(form["file"].Bytes) && props.Count == 0 &&
-                                     !form.ContainsKey("preview") && !form.ContainsKey("mesh");
+                                     !form.ContainsKey("preview") && !form.ContainsKey("mesh") && !form.ContainsKey("pdf");
                     if (doc == null) { doc = new Doc { Id = Docs.Count + 1, Folder = folder, FileName = name }; Docs.Add(doc); }
                     else if (!unchanged) doc.Version++;
                     doc.Content = form["file"].Bytes;
                     doc.Props = props;
                     doc.Source = form["source"].Text;
                     doc.Structure = form.ContainsKey("structure") ? JToken.Parse(form["structure"].Text) : null;
+                    doc.DrawingPdf = form.ContainsKey("pdf") ? form["pdf"].Bytes : null;
                     doc.CheckedOutBy = form["keep_checked_out"].Text == "1" ? (int?)UserId : null;
                     var s = Summary(doc);
                     if (doc.Structure != null) s["bom"] = JObject.FromObject(new { id = 1 });
