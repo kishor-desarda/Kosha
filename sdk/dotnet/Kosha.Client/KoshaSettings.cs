@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 using System;
+using System.Collections.Generic;
 using System.IO;
 using Newtonsoft.Json;
 
@@ -67,6 +68,30 @@ namespace Kosha.Client
             string rel = dir.Substring(root.Length).Trim('\\', '/');
             if (rel.Length == 0) return null;
             return "Kosha/" + rel.Replace('\\', '/');
+        }
+
+        /// <summary>
+        /// The local file a Kosha folder and file name map to inside <see cref="WorkspaceRoot"/>. "Kosha" itself,
+        /// with or without the leading slash, is the workspace root: "Kosha/Products/Mixers" and "Products/Mixers"
+        /// both give WorkspaceRoot\Products\Mixers; "Kosha" alone gives WorkspaceRoot\fileName. Returns null when
+        /// the workspace root or the file name is missing.
+        /// </summary>
+        public string LocalPathFor(string koshaFolder, string fileName)
+        {
+            if (string.IsNullOrEmpty(WorkspaceRoot) || string.IsNullOrEmpty(fileName)) return null;
+            var folders = new List<string>();
+            foreach (var segment in (koshaFolder ?? "").Split(new[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string part = segment.Trim();
+                if (part.Length == 0 || part == "." || part == "..") continue;   // never leave the workspace
+                if (folders.Count == 0 && string.Equals(part, "Kosha", StringComparison.OrdinalIgnoreCase)) continue;
+                folders.Add(part);
+            }
+            var all = new string[folders.Count + 2];
+            all[0] = WorkspaceRoot;
+            for (int i = 0; i < folders.Count; i++) all[i + 1] = folders[i];
+            all[all.Length - 1] = fileName;
+            return Path.Combine(all);
         }
     }
 }

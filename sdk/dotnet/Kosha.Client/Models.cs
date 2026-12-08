@@ -24,6 +24,8 @@ namespace Kosha.Client
         [JsonProperty("exists")] public bool Exists { get; set; } = true;
         [JsonProperty("id")] public int Id { get; set; }
         [JsonProperty("folder_id")] public int FolderId { get; set; }
+        /// <summary>The part (item) this file belongs to, so the pane can show "where used" without a second lookup.</summary>
+        [JsonProperty("item_id")] public int? ItemId { get; set; }
         [JsonProperty("filename")] public string FileName { get; set; }
         [JsonProperty("part_number")] public string PartNumber { get; set; }
         [JsonProperty("description")] public string Description { get; set; }
@@ -36,6 +38,7 @@ namespace Kosha.Client
         [JsonProperty("latest_sha")] public string LatestSha { get; set; }
         [JsonProperty("actions")] public Dictionary<string, ActionCheck> Actions { get; set; } = new Dictionary<string, ActionCheck>();
         [JsonProperty("bom")] public object Bom { get; set; }
+        [JsonProperty("writeback")] public Dictionary<string, string> Writeback { get; set; }
 
         public ActionCheck Action(string name) =>
             Actions != null && Actions.TryGetValue(name, out var a) && a != null ? a : new ActionCheck { Ok = false, Why = "" };
@@ -79,6 +82,7 @@ namespace Kosha.Client
         public List<StructureLine> Structure { get; set; }
         public byte[] PreviewPng { get; set; }
         public byte[] MeshStl { get; set; }
+        public byte[] DrawingPdf { get; set; }
         public string Comment { get; set; } = "";
         public bool KeepCheckedOut { get; set; }
         public string Configuration { get; set; } = "";

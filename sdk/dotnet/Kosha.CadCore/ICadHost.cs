@@ -82,4 +82,28 @@ namespace Kosha.CadCore
         void Close(CadDocument doc);
         CadDocument Open(string path, CadDocumentKind kind);
     }
+
+    /// <summary>
+    /// The optional half of a CAD host: saving a document under another path and inserting one into the open
+    /// assembly. A host that cannot do either simply does not implement this interface, and the session falls
+    /// back to uploading the file from where it is and opening it instead of inserting it.
+    /// </summary>
+    public interface ICadHostWorkspace
+    {
+        /// <summary>Saves the document under <paramref name="targetPath"/>; true when it was written.</summary>
+        bool SaveAs(CadDocument doc, string targetPath);
+
+        /// <summary>Inserts an existing file as a component of the active assembly; true when it was inserted.</summary>
+        bool InsertComponent(string path);
+    }
+
+    /// <summary>
+    /// Optional capability for CAD hosts that can export a 2D drawing directly to PDF at check-in so Kosha
+    /// can display it in the web viewer and produce a stamped PDF automatically on release.
+    /// </summary>
+    public interface ICadHostPdf
+    {
+        /// <summary>Exports a 2D drawing document to PDF bytes; returns null when unsupported or failed.</summary>
+        byte[] ExportDrawingPdf(CadDocument doc);
+    }
 }

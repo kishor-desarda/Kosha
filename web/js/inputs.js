@@ -2,9 +2,10 @@
 // Inputs library (reference material per part or per project) and the project pages.
 import {
   S, h, mount, clear, append, icon, get, post, put, patch, del, upload, toast, fail, dialog, confirmDlg, fmtDate, fmtSize,
-  ago, store, can, debounce,
+  ago, store, can, debounce, stateChip,
 } from './core.js';
 import { favButton } from './workbench.js';
+import { newMachine, bomStateChip } from './bomviews.js';
 
 const changed = () => window.dispatchEvent(new Event('kosha:changed'));
 const ENG_WHY = 'Adding and changing inputs needs the engineer role.';
@@ -147,6 +148,16 @@ const tagPicker = (id, initial = [], onChange) => chipPicker({ id, placeholder: 
 const itemPicker = (id, initial = [], onChange) => chipPicker({ id, placeholder: 'Part number or description', onChange,
   initial: initial.map(i => ({ value: i.id, label: i.part_number, sub: i.description })),
   search: async q => (await get(`/api/items?q=${encodeURIComponent(q)}&limit=30`)).items.map(i => ({ value: i.id, label: i.part_number, sub: i.description })) });
+const docPicker = (id, initial = [], onChange) => chipPicker({ id, placeholder: 'File name, part number or description', onChange,
+  initial: initial.map(d => ({ value: d.id, label: d.filename, sub: d.part_number || d.description })),
+  search: async q => (await get(`/api/documents?q=${encodeURIComponent(q)}&limit=30`)).documents.map(d => ({
+    value: d.id, label: d.filename, sub: `${d.part_number ? `${d.part_number} · ` : ''}Rev ${d.revision} (${d.state.replace('_', ' ')})`,
+  })) });
+const machinePicker = (id, initial = [], onChange) => chipPicker({ id, placeholder: 'Serial number, customer or machine', onChange,
+  initial: initial.map(m => ({ value: m.id, label: m.serial, sub: `${m.part_number} ${m.description}` })),
+  search: async q => (await get(`/api/machines?q=${encodeURIComponent(q)}`)).machines.map(m => ({
+    value: m.id, label: m.serial, sub: `${m.part_number} ${m.description}${m.project_code ? ` · ${m.project_code}` : ''}`,
+  })) });
 const projectPicker = (id, initial = []) => chipPicker({ id, placeholder: 'Project code or name',
   initial: initial.map(p => ({ value: p.id, label: p.code, sub: p.name })),
   search: async q => (await allProjects()).filter(p => !q || `${p.code} ${p.name} ${p.customer}`.toLowerCase().includes(q.toLowerCase()))
@@ -924,15 +935,18 @@ function projectDialog(p, onSaved) {
     description: h('textarea', { class: 'input', id: 'pj-desc' }, p?.description || ''),
   };
   f.description.value = p?.description || '';
+  const mkFolder = !p ? h('input', { type: 'checkbox', checked: true }) : null;
   dialog({ title: p ? `Edit ${p.code}` : 'New project', body: h('div', { class: 'form-grid' },
     h('div', { class: 'field' }, h('label', { for: 'pj-code' }, 'Project code'), f.code),
     h('div', { class: 'field' }, h('label', { for: 'pj-name' }, 'Name'), f.name),
     h('div', { class: 'field' }, h('label', { for: 'pj-customer' }, 'Customer'), f.customer),
     h('div', { class: 'field' }, h('label', { for: 'pj-start' }, 'Start date'), f.start_date),
     h('div', { class: 'field' }, h('label', { for: 'pj-due' }, 'Due date'), f.due_date),
-    h('div', { class: 'field', style: { gridColumn: '1 / -1' } }, h('label', { for: 'pj-desc' }, 'Description'), f.description)),
+    h('div', { class: 'field', style: { gridColumn: '1 / -1' } }, h('label', { for: 'pj-desc' }, 'Description'), f.description),
+    mkFolder ? h('label', { class: 'check', style: { gridColumn: '1 / -1' } }, mkFolder, 'Create standard project folders in Explorer') : null),
   actions: [{ label: 'Cancel' }, { label: p ? 'Save' : 'Create project', primary: true, onClick: async () => {
     const body = Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.value]));
+    if (mkFolder) body.create_folder = mkFolder.checked;
     const r = p ? await patch(`/api/projects/${p.id}`, body) : await post('/api/projects', body);
     toast(p ? 'Saved' : `Project ${r.project.code} created`, 'ok');
     changed();
@@ -954,24 +968,136 @@ export async function renderProjects(container, _m, params, { setTitle }) {
   };
   const load = async () => {
     const r = await get(`/api/projects?status=${status}&q=${encodeURIComponent(q)}`);
-    mount(list, r.projects.length ? h('div', { class: 'panel' }, h('table', { class: 'tbl' },
-      h('thead', null, h('tr', null, ['Code', 'Name', 'Customer', 'Status', 'Start', 'Due', 'Parts', 'Inputs'].map(t => h('th', null, t)))),
+    mount(list, r.projects.length ? h('div', { class: 'panel', style: { overflow: 'auto' } }, h('table', { class: 'tbl' },
+      h('thead', null, h('tr', null, ['Code', 'Name', 'Customer', 'Status', 'Start', 'Due', 'Docs', 'Machines', 'Parts', 'Inputs'].map(t => h('th', null, t)))),
       h('tbody', null, r.projects.map(p => h('tr', { class: 'clickable', onclick: () => { location.hash = `#/project/${p.id}`; } },
         h('td', { class: 'mono' }, p.code), h('td', null, p.name), h('td', null, p.customer), h('td', null, h('span', { class: `chip st-${p.status === 'open' ? 'open' : 'done'}` }, p.status_label)),
         h('td', { class: 'nowrap' }, p.start_date ? fmtDate(p.start_date, false) : ''), h('td', { class: 'nowrap' }, p.due_date ? fmtDate(p.due_date, false) : ''),
-        h('td', { class: 'num' }, p.item_count), h('td', { class: 'num' }, p.input_count))))))
+        h('td', { class: 'num' }, p.doc_count ?? 0), h('td', { class: 'num' }, p.machine_count ?? 0),
+        h('td', { class: 'num' }, p.item_count ?? 0), h('td', { class: 'num' }, p.input_count ?? 0))))))
       : h('div', { class: 'inp-empty' }, icon('kosha', 30), h('b', null, q ? 'No project matches.' : status === 'closed' ? 'No closed projects.' : 'No projects yet.'),
-        h('span', null, 'A project groups the parts and the reference material (inputs) of one customer order or development.')));
+        h('span', null, 'A project groups the documents, machines, parts and reference material (inputs) of one customer order or development.')));
   };
   search.addEventListener('input', debounce(() => { q = search.value.trim(); load().catch(fail); }, 250));
   drawSeg();
   mount(container, h('div', { class: 'page-pad' },
-    h('div', { class: 'page-head' }, h('div', { style: { flex: 1 } }, h('div', { class: 'small muted' }, h('a', { href: '#/inputs' }, 'Inputs'), ' › Projects'), h('h1', null, 'Projects'),
-      h('div', { class: 'sub' }, 'Customer orders and developments, with their parts and inputs.')),
-    can('engineer') ? h('div', { class: 'row wrap' }, h('button', { class: 'btn', onclick: salesOrderDialog }, 'From a sales order'),
+    h('div', { class: 'page-head' }, h('div', { style: { flex: 1 } }, h('h1', null, 'Projects'),
+      h('div', { class: 'sub' }, 'Customer orders and developments, with their documents, machines, parts and inputs.')),
+    can('engineer') ? h('div', { class: 'row wrap' },
+      S.user.role === 'admin' ? h('a', { class: 'btn ghost', href: '#/admin?tab=rules', title: 'Configure the standard folder template for all projects in Admin › Rules' }, icon('settings', 16), 'Folder template') : null,
+      h('button', { class: 'btn', onclick: salesOrderDialog }, 'From a sales order'),
       h('button', { class: 'btn primary', onclick: () => projectDialog(null, p => { location.hash = `#/project/${p.id}`; }) }, icon('plus', 16), 'New project')) : disabledBtn('New project', 'plus', 'Creating projects needs the engineer role.')),
     h('div', { class: 'row wrap', style: { marginBottom: '12px' } }, search, seg), list));
   await load();
+}
+
+function projectSubfolderDialog(p, folders, defaultParentId, onDone) {
+  const sel = h('select', { class: 'input', id: 'ps-parent' });
+  for (const f of folders) {
+    sel.appendChild(h('option', { value: String(f.id), selected: String(defaultParentId || p.folder_id) === String(f.id) },
+      `${'— '.repeat(f.depth)}${f.is_root ? `${p.code} (root)` : f.name}`));
+  }
+  const name = h('input', { class: 'input', id: 'ps-name', placeholder: 'e.g. Esquemas, Calculos_v2 or ELEC/Cuadros' });
+  dialog({
+    title: 'New project subfolder',
+    body: h('div', { class: 'form-grid' },
+      h('div', { class: 'field', style: { gridColumn: '1 / -1' } }, h('label', { for: 'ps-parent' }, 'Parent folder'), sel),
+      h('div', { class: 'field', style: { gridColumn: '1 / -1' } }, h('label', { for: 'ps-name' }, 'Folder name'), name,
+        h('span', { class: 'hint' }, 'You can nest levels with /, for example ELEC/Esquemas.'))),
+    actions: [{ label: 'Cancel' }, {
+      label: 'Create folder', primary: true, onClick: async () => {
+        if (!name.value.trim()) { toast('Enter a folder name', 'err'); return false; }
+        await post(`/api/projects/${p.id}/folders`, { parent_id: Number(sel.value), name: name.value.trim() });
+        toast('Subfolder created', 'ok');
+        onDone();
+      },
+    }],
+  });
+}
+
+function projectUploadDialog(p, folders, defaultFolderId, preFiles, onDone) {
+  let pickedFiles = preFiles ? [...preFiles] : [];
+  const fileIn = h('input', { type: 'file', multiple: true, style: { display: 'none' } });
+  const fileInfo = h('div', { class: 'small muted' });
+  const updateInfo = () => {
+    fileInfo.textContent = pickedFiles.length
+      ? pickedFiles.map(f => `${f.name} (${fmtSize(f.size)})`).join(', ')
+      : 'No files selected yet.';
+  };
+  fileIn.addEventListener('change', () => { pickedFiles = [...fileIn.files]; updateInfo(); });
+  updateInfo();
+
+  const folderSel = h('select', { class: 'input', id: 'pu-folder' });
+  for (const f of folders) {
+    folderSel.appendChild(h('option', { value: String(f.id), selected: String(defaultFolderId || p.folder_id) === String(f.id) },
+      `${'— '.repeat(f.depth)}${f.is_root ? `${p.code} (root)` : f.name}`));
+  }
+  const pn = h('input', { class: 'input mono', id: 'pu-pn', placeholder: 'Leave empty to auto-generate (e.g. PRJ-2026-014-ELEC-001)' });
+  const autoCode = h('input', { type: 'checkbox', checked: true });
+  const desc = h('input', { class: 'input', id: 'pu-desc', placeholder: 'Optional description (defaults to file name)' });
+  const mat = h('input', { class: 'input', id: 'pu-mat', placeholder: 'Optional material' });
+  const comment = h('input', { class: 'input', id: 'pu-comment', placeholder: 'Optional check-in note' });
+
+  dialog({
+    title: `Upload document to ${p.code}`,
+    wide: true,
+    body: [
+      h('div', { class: 'col', style: { gap: '10px' } },
+        h('div', { class: 'row wrap', style: { alignItems: 'center', gap: '10px' } },
+          fileIn,
+          h('button', { class: 'btn', onclick: () => fileIn.click() }, icon('upload', 15), pickedFiles.length ? 'Change files' : 'Choose files…'),
+          fileInfo),
+        h('div', { class: 'form-grid' },
+          h('div', { class: 'field', style: { gridColumn: '1 / -1' } }, h('label', { for: 'pu-folder' }, 'Project folder'), folderSel),
+          h('div', { class: 'field', style: { gridColumn: '1 / -1' } }, h('label', { for: 'pu-pn' }, 'Part / Document code'), pn,
+            h('label', { class: 'check small', style: { marginTop: '4px' } }, autoCode, 'Auto-generate part code from project + folder and create & link the part automatically')),
+          h('div', { class: 'field' }, h('label', { for: 'pu-desc' }, 'Description'), desc),
+          h('div', { class: 'field' }, h('label', { for: 'pu-mat' }, 'Material'), mat),
+          h('div', { class: 'field', style: { gridColumn: '1 / -1' } }, h('label', { for: 'pu-comment' }, 'Comment'), comment))),
+    ],
+    actions: [{ label: 'Cancel' }, {
+      label: 'Upload & link', primary: true, onClick: async () => {
+        if (!pickedFiles.length) { toast('Choose at least one file first.', 'err'); return false; }
+        const fd = new FormData();
+        for (const f of pickedFiles) fd.append('file', f);
+        fd.append('folder_id', folderSel.value);
+        fd.append('auto_code', autoCode.checked ? '1' : '0');
+        if (pn.value.trim()) fd.append('part_number', pn.value.trim());
+        if (desc.value.trim()) fd.append('description', desc.value.trim());
+        if (mat.value.trim()) fd.append('material', mat.value.trim());
+        if (comment.value.trim()) fd.append('comment', comment.value.trim());
+        const r = await upload(`/api/projects/${p.id}/upload`, fd);
+        for (const er of r.errors || []) toast(`${er.filename}: ${er.error}`, 'err');
+        if ((r.documents || []).length) {
+          toast(`Uploaded ${plural(r.documents.length, 'document')} and linked to ${p.code}`, 'ok');
+          changed();
+          onDone();
+        } else if ((r.errors || []).length) {
+          return false;
+        }
+      },
+    }],
+  });
+}
+
+function linkExistingDocsDialog(p, onDone) {
+  const dp = docPicker('pp-doc-dlg');
+  dialog({
+    title: `Link existing documents to ${p.code}`,
+    body: [
+      h('p', { class: 'small muted', style: { marginTop: 0 } }, 'Link existing drawings or files from anywhere in Explorer to this project without copying them.'),
+      h('div', { class: 'field' }, h('label', { for: 'pp-doc-dlg' }, 'Documents'), dp.el),
+    ],
+    actions: [{ label: 'Cancel' }, {
+      label: 'Link documents', primary: true, onClick: async () => {
+        const chosen = dp.get();
+        if (!chosen.length) { toast('Choose a document first.', 'err'); return false; }
+        for (const c of chosen) await post(`/api/projects/${p.id}/documents`, { document_id: c.value });
+        toast('Documents linked', 'ok');
+        onDone();
+      },
+    }],
+  });
 }
 
 // The project of an ERP sales order with the standard folders (the ERP connector does this by itself when it can).
@@ -993,13 +1119,173 @@ function salesOrderDialog() {
 export async function renderProject(container, [id], _p, { setTitle }) {
   await ensureCss();
   let lib = null;
+  let activeFolder = 'all';   // 'all' | 'external' | number (folder id)
   const load = async () => {
     const { project: p } = await get(`/api/projects/${id}`);
     setTitle(p.code);
     const eng = can('engineer');
+    const machPick = eng ? machinePicker('pp-mach') : null;
     const item = eng ? itemPicker('pp-item') : null;
+    const docs = p.documents || [];
+    const folders = p.folders || [];
+    const folderIds = new Set(folders.map(f => f.id));
+    if (typeof activeFolder === 'number' && !folderIds.has(activeFolder)) activeFolder = 'all';
+    const machs = p.machines || [];
+    const transmittals = p.transmittals || [];
     const libRoot = h('div');
     if (lib) lib.stop();
+
+    // Folder descendants map for filtering documents inside selected folder
+    const childrenOf = {};
+    for (const f of folders) (childrenOf[f.parent_id] ||= []).push(f);
+    const descendantsOf = fid => {
+      const s = new Set([fid]);
+      const q = [fid];
+      while (q.length) {
+        const cur = q.shift();
+        for (const ch of (childrenOf[cur] || [])) { s.add(ch.id); q.push(ch.id); }
+      }
+      return s;
+    };
+    const folderById = Object.fromEntries(folders.map(f => [f.id, f]));
+    const extDocs = docs.filter(d => !d.in_folder);
+
+    const docsBody = h('div');
+    const drawDocsExplorer = () => {
+      const selFolder = typeof activeFolder === 'number' ? folderById[activeFolder] : null;
+      const uploadTarget = selFolder ? selFolder.id : (p.folder_id || (folders[0] && folders[0].id) || null);
+      const visibleDocs = activeFolder === 'all' ? docs
+        : activeFolder === 'external' ? extDocs
+          : docs.filter(d => descendantsOf(activeFolder).has(d.folder_id));
+      const directSubfolders = selFolder ? (childrenOf[selFolder.id] || []) : (p.folder_id ? (childrenOf[p.folder_id] || []) : []);
+
+      const navBtn = (key, label, count, depth = 0) => {
+        const active = activeFolder === key;
+        return h('button', {
+          class: `btn ghost sm`,
+          style: {
+            justifyContent: 'space-between', width: '100%', textAlign: 'left',
+            paddingLeft: `${10 + depth * 14}px`, fontWeight: active ? 700 : 400,
+            background: active ? 'var(--sel)' : 'transparent',
+          },
+          onclick: () => { activeFolder = key; drawDocsExplorer(); },
+        }, h('span', { class: 'ellipsis' }, depth > 0 ? '📁 ' : '', label), h('span', { class: 'small muted' }, String(count)));
+      };
+
+      const treeCol = h('div', {
+        style: {
+          flex: '0 0 230px', borderRight: '1px solid var(--line)', padding: '10px',
+          display: 'flex', flexDirection: 'column', gap: '3px',
+        },
+      },
+      navBtn('all', 'All project documents', docs.length, 0),
+      ...folders.filter(f => !f.is_root).map(f => navBtn(f.id, f.name, f.doc_count, f.depth)),
+      extDocs.length ? navBtn('external', 'Linked (outside folders)', extDocs.length, 0) : null,
+      !folders.length && eng ? h('button', {
+        class: 'btn sm primary', style: { marginTop: '8px' },
+        onclick: async () => {
+          try { await post(`/api/projects/${p.id}/folders`, {}); toast('Standard folders created', 'ok'); load(); } catch (e) { fail(e); }
+        },
+      }, icon('plus', 14), 'Initialize standard folders') : null);
+
+      const contentCol = h('div', { style: { flex: '1 1 420px', minWidth: 0, padding: '12px' } },
+        h('div', { class: 'row wrap', style: { alignItems: 'center', gap: '8px', marginBottom: '10px' } },
+          h('div', { class: 'small muted', style: { flex: 1 } },
+            selFolder ? `${p.code} / ${selFolder.path || '(root)'}` : activeFolder === 'external' ? 'Linked documents outside project folders' : `All documents in ${p.code}`),
+          eng && folders.length ? h('button', {
+            class: 'btn sm primary',
+            onclick: () => projectUploadDialog(p, folders, uploadTarget, null, load),
+          }, icon('upload', 14), 'Upload document') : null,
+          eng && folders.length ? h('button', {
+            class: 'btn sm',
+            onclick: () => projectSubfolderDialog(p, folders, uploadTarget, load),
+          }, icon('plus', 14), 'Subfolder') : null,
+          eng ? h('button', {
+            class: 'btn sm',
+            onclick: () => linkExistingDocsDialog(p, load),
+          }, icon('link', 14), 'Link existing') : null),
+        selFolder && directSubfolders.length ? h('div', { class: 'row wrap', style: { gap: '6px', marginBottom: '10px' } },
+          directSubfolders.map(sf => h('button', { class: 'btn sm ghost', onclick: () => { activeFolder = sf.id; drawDocsExplorer(); } },
+            `📁 ${sf.name} (${sf.doc_count})`))) : null,
+        visibleDocs.length ? h('div', { style: { overflow: 'auto' } }, h('table', { class: 'tbl' },
+          h('thead', null, h('tr', null, ['Document', 'Part', 'Folder', 'Rev', 'State', ''].map(t => h('th', null, t)))),
+          h('tbody', null, visibleDocs.map(d => {
+            const fObj = folderById[d.folder_id];
+            return h('tr', { class: 'clickable', onclick: () => { location.hash = `#/doc/${d.id}`; } },
+              h('td', null, h('b', null, d.filename), d.description ? h('div', { class: 'small muted' }, d.description) : null),
+              h('td', { class: 'mono', onclick: e => { if (d.part_number) e.stopPropagation(); } },
+                d.part_number || h('span', { class: 'muted' }, '—')),
+              h('td', { class: 'small muted' }, fObj ? (fObj.path || '(root)') : 'Linked'),
+              h('td', { class: 'nowrap' }, `Rev ${d.revision} · v${d.version}`),
+              h('td', null, stateChip(d.state)),
+              h('td', { class: 'nowrap', style: { textAlign: 'right' }, onclick: e => e.stopPropagation() },
+                eng && d.linked ? h('button', { class: 'btn sm ghost', title: `Unlink ${d.filename}`, onclick: async () => {
+                  try { await del(`/api/projects/${p.id}/documents/${d.id}`); toast('Unlinked', 'ok'); load(); } catch (e) { fail(e); }
+                } }, icon('x', 14)) : null));
+          }))))
+          : h('div', { class: 'empty', style: { padding: '24px 12px' } },
+            folders.length ? 'No documents in this folder yet. Click "Upload document" or drag & drop files here.'
+              : 'Initialize the standard project folders on the left to organize and upload documents by discipline (GA, MEC, ELEC, CALC…).'));
+
+      if (eng && folders.length) {
+        contentCol.addEventListener('dragover', e => { if ([...e.dataTransfer.types].includes('Files')) e.preventDefault(); });
+        contentCol.addEventListener('drop', e => {
+          if (e.dataTransfer.files.length) {
+            e.preventDefault();
+            projectUploadDialog(p, folders, uploadTarget, [...e.dataTransfer.files], load);
+          }
+        });
+      }
+
+      mount(docsBody, h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'stretch' } }, treeCol, contentCol));
+    };
+    drawDocsExplorer();
+
+    const docsPanel = h('section', { class: 'panel', style: { marginBottom: '16px' } },
+      h('div', { class: 'panel-h' }, h('h2', null, `Documents & Folders (${docs.length})`), h('span', { class: 'spacer' }),
+        p.folder_id ? h('a', { class: 'btn sm ghost', href: `#/files/${p.folder_id}` }, icon('kosha', 14), 'Open in Explorer') : null),
+      docsBody);
+
+    const machPanel = h('section', { class: 'panel', style: { marginBottom: '16px' } },
+      h('div', { class: 'panel-h' }, h('h2', null, `Machines (${machs.length})`), h('span', { class: 'spacer' }),
+        eng ? h('button', { class: 'btn sm primary', onclick: () => newMachine(load, { project_id: p.id, customer: p.customer || '', order_ref: p.sales_order || '' }) },
+          icon('plus', 14), 'Record machine for project') : null),
+      h('div', { class: 'panel-b col', style: { gap: '10px' } },
+        machs.length ? h('div', { style: { overflow: 'auto' } }, h('table', { class: 'tbl' },
+          h('thead', null, h('tr', null, ['Serial', 'Machine', 'BOM', 'Built', 'Commissioned', ''].map(t => h('th', null, t)))),
+          h('tbody', null, machs.map(m => h('tr', { class: 'clickable', onclick: () => {
+            location.hash = m.rows ? `#/bom-view/${m.item_id}?view=as_built&serial=${encodeURIComponent(m.serial)}` : `#/item/${m.item_id}`;
+          } },
+            h('td', { class: 'mono' }, h('b', null, m.serial)),
+            h('td', null, h('span', { class: 'mono' }, m.part_number), ' ', m.description),
+            h('td', { class: 'nowrap' }, bomStateChip(m)),
+            h('td', { class: 'nowrap' }, fmtDate(m.built_on, false)),
+            h('td', { class: 'nowrap' }, m.commissioned_on ? fmtDate(m.commissioned_on, false) : h('span', { class: 'muted' }, 'Not yet')),
+            h('td', { class: 'nowrap', style: { textAlign: 'right' }, onclick: e => e.stopPropagation() },
+              eng && m.bom_state !== 'released' ? h('button', { class: 'btn sm ghost', title: 'Sync BOM from latest released or in-work BOM', onclick: async () => {
+                try { await post(`/api/machines/${m.id}/sync-bom`, {}); toast('BOM synced', 'ok'); load(); } catch (e) { fail(e); }
+              } }, 'Sync BOM') : null,
+              eng ? h('button', { class: 'btn sm ghost', title: `Unlink ${m.serial}`, onclick: async () => {
+                try { await del(`/api/projects/${p.id}/machines/${m.id}`); toast('Unlinked', 'ok'); load(); } catch (e) { fail(e); }
+              } }, icon('x', 14), 'Unlink') : null))))))
+          : h('div', { class: 'small muted' }, 'No machines linked to this project yet. You can record a machine even before its BOM is released.'),
+        eng ? h('div', { class: 'row wrap' }, h('div', { style: { flex: '1 1 320px', maxWidth: '520px' } }, machPick.el),
+          h('button', { class: 'btn sm', onclick: async () => {
+            const chosen = machPick.get();
+            if (!chosen.length) { toast('Choose a machine first.', 'err'); return; }
+            try { for (const c of chosen) await post(`/api/projects/${p.id}/machines`, { machine_id: c.value }); toast('Machines linked', 'ok'); load(); } catch (e) { fail(e); }
+          } }, icon('link', 14), 'Link existing machine')) : null));
+
+    const transPanel = transmittals.length ? h('section', { class: 'panel', style: { marginBottom: '16px' } },
+      h('div', { class: 'panel-h' }, h('h2', null, `Transmittals (${transmittals.length})`), h('span', { class: 'spacer' }),
+        h('a', { class: 'btn sm', href: '#/transmittals' }, 'All transmittals')),
+      h('table', { class: 'tbl' },
+        h('thead', null, h('tr', null, ['Number', 'Recipient', 'Purpose', 'Status', 'Date'].map(t => h('th', null, t)))),
+        h('tbody', null, transmittals.map(tr => h('tr', { class: 'clickable', onclick: () => { location.hash = '#/transmittals'; } },
+          h('td', { class: 'mono' }, tr.number), h('td', null, tr.recipient), h('td', null, tr.purpose || '—'),
+          h('td', null, h('span', { class: `chip st-${tr.status === 'open' ? 'open' : 'done'}` }, tr.status)),
+          h('td', { class: 'nowrap' }, fmtDate(tr.created_at, false))))))) : null;
+
     mount(container, h('div', { class: 'page-pad' },
       h('div', { class: 'page-head' },
         h('div', { style: { flex: 1, minWidth: '280px' } }, h('div', { class: 'small muted' }, h('a', { href: '#/projects' }, 'Projects'), ' › ', p.code),
@@ -1016,6 +1302,8 @@ export async function renderProject(container, [id], _p, { setTitle }) {
           h('button', { class: 'btn', onclick: async () => {
             try { await patch(`/api/projects/${p.id}`, { status: p.status === 'open' ? 'closed' : 'open' }); toast(p.status === 'open' ? 'Project closed. Its parts and inputs stay as they are.' : 'Project reopened', 'ok'); changed(); load(); } catch (e) { fail(e); }
           } }, icon(p.status === 'open' ? 'check' : 'refresh', 16), p.status === 'open' ? 'Close project' : 'Reopen')) : null),
+      docsPanel,
+      machPanel,
       h('section', { class: 'panel', style: { marginBottom: '16px' } },
         h('div', { class: 'panel-h' }, h('h2', null, `Parts (${p.items.length})`)),
         h('div', { class: 'panel-b col', style: { gap: '10px' } },
@@ -1027,6 +1315,7 @@ export async function renderProject(container, [id], _p, { setTitle }) {
             if (!chosen.length) { toast('Choose a part first.', 'err'); return; }
             try { for (const c of chosen) await post(`/api/projects/${p.id}/items`, { item_id: c.value }); toast('Linked', 'ok'); load(); } catch (e) { fail(e); }
           } }, icon('link', 14), 'Link parts')) : null)),
+      transPanel,
       S.user.kind === 'vendor' ? null : h('section', null, h('h2', { style: { margin: '0 0 10px' } }, `Inputs (${p.input_count})`), libRoot)));
     // a vendor account sees the project's parts and their files, not the company's inputs library
     lib = S.user.kind === 'vendor' ? null : library(libRoot, { fixed: { project: p.id }, compact: true, uploadDefaults: { projects: [{ id: p.id, code: p.code, name: p.name }] } });

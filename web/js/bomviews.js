@@ -135,20 +135,34 @@ async function ratesDialog() {
 
 // ------------------------------------------------------------------ installed base --
 
+export function bomStateChip(m) {
+  if (m.bom_state === 'released') return h('span', { class: 'chip st-released' }, `Rev ${m.revision} · ${m.rows} rows`);
+  if (m.bom_state && m.bom_state !== 'none') return h('span', { class: 'chip st-review', title: 'Recorded from an unreleased BOM. Use Sync BOM once released.' }, `Draft BOM · ${m.rows} rows`);
+  return h('span', { class: 'chip st-draft', title: 'No BOM yet. Use Sync BOM once the assembly BOM exists.' }, 'No BOM yet');
+}
+
 export async function renderMachines(container, _m, params, { setTitle }) {
   setTitle('Machines');
   const q = h('input', { class: 'input', type: 'search', value: params.q || '', placeholder: 'Serial number, customer, site, order or machine', 'aria-label': 'Find machines', style: { maxWidth: '380px' } });
   const tbody = h('tbody');
   const draw = async () => {
     const r = await get(`/api/machines?q=${encodeURIComponent(q.value)}`);
-    mount(tbody, r.machines.length ? r.machines.map(m => h('tr', { class: 'clickable', onclick: () => { location.hash = `#/bom-view/${m.item_id}?view=as_built&serial=${encodeURIComponent(m.serial)}`; } },
-      h('td', { class: 'mono' }, m.serial), h('td', null, h('span', { class: 'mono' }, m.part_number), ' ', m.description), h('td', null, m.revision),
+    mount(tbody, r.machines.length ? r.machines.map(m => h('tr', { class: 'clickable', onclick: () => {
+      location.hash = m.rows ? `#/bom-view/${m.item_id}?view=as_built&serial=${encodeURIComponent(m.serial)}` : `#/item/${m.item_id}`;
+    } },
+      h('td', { class: 'mono' }, m.serial), h('td', null, h('span', { class: 'mono' }, m.part_number), ' ', m.description),
+      h('td', { class: 'nowrap' }, bomStateChip(m)),
+      h('td', { onclick: e => { if (m.project_id) e.stopPropagation(); } }, m.project_id ? h('a', { class: 'chip st-open mono', href: `#/project/${m.project_id}`, title: m.project_name || '' }, m.project_code) : h('span', { class: 'muted' }, '—')),
       h('td', null, m.customer || h('span', { class: 'muted' }, '—'), m.site ? h('div', { class: 'small muted' }, m.site) : null), h('td', null, m.order_ref),
       h('td', { class: 'nowrap' }, fmtDate(m.built_on, false)), h('td', { class: 'nowrap' }, m.commissioned_on ? fmtDate(m.commissioned_on, false) : h('span', { class: 'muted' }, 'Not yet')),
       h('td', null, m.deviations.map(d => h('span', { class: 'chip st-review', style: { marginRight: '4px' } }, d))),
-      h('td', { class: 'nowrap', onclick: e => e.stopPropagation() }, can('engineer') ? h('button', { class: 'btn sm', onclick: () => editMachine(m, draw) }, 'Edit') : null,
+      h('td', { class: 'nowrap', onclick: e => e.stopPropagation() },
+        can('engineer') && m.bom_state !== 'released' ? h('button', { class: 'btn sm ghost', title: 'Sync BOM from latest released or in-work BOM', onclick: async () => {
+          try { await post(`/api/machines/${m.id}/sync-bom`, {}); toast('BOM synced', 'ok'); draw(); } catch (e) { fail(e); }
+        } }, 'Sync BOM') : null,
+        can('engineer') ? h('button', { class: 'btn sm', onclick: () => editMachine(m, draw) }, 'Edit') : null,
         can('approver') ? h('button', { class: 'btn sm ghost', onclick: () => withdrawMachine(m, draw) }, 'Withdraw') : null)))
-      : h('tr', null, h('td', { colspan: 9 }, h('div', { class: 'empty' }, q.value ? 'No machine matches.' : 'No machines recorded yet. Record each machine you deliver, so its as-built BOM is kept for spares.'))));
+      : h('tr', null, h('td', { colspan: 10 }, h('div', { class: 'empty' }, q.value ? 'No machine matches.' : 'No machines recorded yet. Record each machine you deliver, so its as-built BOM is kept for spares.'))));
   };
   let t;
   q.addEventListener('input', () => { clearTimeout(t); t = setTimeout(draw, 250); });
@@ -158,31 +172,70 @@ export async function renderMachines(container, _m, params, { setTitle }) {
     can('engineer') ? h('button', { class: 'btn primary', onclick: () => newMachine(draw) }, icon('plus', 16), 'Record a machine') : null),
     h('div', { style: { marginBottom: '12px' } }, q),
     h('div', { class: 'panel', style: { overflow: 'auto' } }, h('table', { class: 'tbl' },
-      h('thead', null, h('tr', null, ['Serial', 'Machine', 'Rev', 'Customer', 'Order', 'Built', 'Commissioned', 'Deviations', ''].map(x => h('th', null, x)))), tbody))));
+      h('thead', null, h('tr', null, ['Serial', 'Machine', 'BOM', 'Project', 'Customer', 'Order', 'Built', 'Commissioned', 'Deviations', ''].map(x => h('th', null, x)))), tbody))));
   await draw();
 }
 
-function newMachine(done) {
+async function projectSelect(id, selectedId) {
+  const sel = h('select', { class: 'input', id }, h('option', { value: '' }, 'No project'));
+  let list = [];
+  try {
+    list = (await get('/api/projects?limit=500')).projects;
+    for (const p of list) {
+      sel.appendChild(h('option', { value: String(p.id), selected: String(selectedId || '') === String(p.id) },
+        `${p.code}${p.name ? ` — ${p.name}` : ''}${p.status === 'closed' ? ' (closed)' : ''}`));
+    }
+  } catch (e) { /* keep empty list */ }
+  return { sel, list };
+}
+
+export async function newMachine(done, defaults = {}) {
   let picked = null;
-  const info = h('div', { class: 'small' }, 'Choose the machine (its top assembly). Its latest released BOM becomes the as-built BOM.');
+  const info = h('div', { class: 'small' }, 'Choose the machine (its top assembly). Uses the released BOM if available, or the in-work BOM (you can also record a machine before its BOM is released and sync it later).');
   const fields = { serial: ['Serial number', 'Leave empty for the next number of the family'], family: ['Product family', 'Two letters, for example MX'], customer: ['Customer', ''], site: ['Site', ''], order_ref: ['Sales order', ''], built_on: ['Built on', ''] };
-  const inputs = Object.fromEntries(Object.keys(fields).map(k => [k, h('input', { class: 'input', id: `mb-${k}`, type: k === 'built_on' ? 'date' : 'text', value: k === 'built_on' ? today() : '' })]));
+  const inputs = Object.fromEntries(Object.keys(fields).map(k => [k, h('input', {
+    class: 'input', id: `mb-${k}`, type: k === 'built_on' ? 'date' : 'text',
+    value: defaults[k] ?? (k === 'built_on' ? today() : ''),
+  })]));
+  const { sel: projSel, list: projList } = await projectSelect('mb-project', defaults.project_id);
+  projSel.addEventListener('change', () => {
+    const p = projList.find(x => String(x.id) === projSel.value);
+    if (p) {
+      if (!inputs.customer.value && p.customer) inputs.customer.value = p.customer;
+      if (!inputs.order_ref.value && p.sales_order) inputs.order_ref.value = p.sales_order;
+    }
+  });
+  const allowDraft = h('input', { type: 'checkbox', checked: Boolean(defaults.project_id) });
   dialog({ title: 'Record a machine', body: [info, itemPicker(it => { picked = it; info.textContent = `Machine: ${it.part_number} ${it.description}`; if (it.family && !inputs.family.value) inputs.family.value = it.family; }),
-    h('div', { class: 'form-grid' }, Object.entries(fields).map(([k, [label, hint]]) => h('div', { class: 'field' }, h('label', { for: `mb-${k}` }, label), inputs[k], hint ? h('span', { class: 'hint' }, hint) : null)))],
+    h('div', { class: 'form-grid' },
+      h('div', { class: 'field', style: { gridColumn: '1 / -1' } }, h('label', { for: 'mb-project' }, 'Project'), projSel),
+      ...Object.entries(fields).map(([k, [label, hint]]) => h('div', { class: 'field' }, h('label', { for: `mb-${k}` }, label), inputs[k], hint ? h('span', { class: 'hint' }, hint) : null)),
+      h('label', { class: 'check', style: { gridColumn: '1 / -1' } }, allowDraft, 'Allow recording before BOM is released (use Sync BOM once released)'))],
   actions: [{ label: 'Cancel' }, { label: 'Record', primary: true, onClick: async () => {
     if (!picked) { toast('Choose the machine first', 'err'); return false; }
-    const r = await post('/api/machines', { item_id: picked.id, ...Object.fromEntries(Object.entries(inputs).map(([k, el]) => [k, el.value])) });
+    const body = {
+      item_id: picked.id,
+      allow_unreleased: allowDraft.checked,
+      ...Object.fromEntries(Object.entries(inputs).map(([k, el]) => [k, el.value])),
+    };
+    if (projSel.value) body.project_id = Number(projSel.value);
+    const r = await post('/api/machines', body);
     toast(`Machine ${r.machine.serial} recorded with ${r.machine.rows} BOM rows`, 'ok');
     done();
   } }] });
 }
 
-function editMachine(m, done) {
+async function editMachine(m, done) {
   const keys = { customer: 'Customer', site: 'Site', order_ref: 'Sales order', commissioned_on: 'Commissioned on', note: 'Note' };
   const inputs = Object.fromEntries(Object.keys(keys).map(k => [k, h('input', { class: 'input', id: `me-${k}`, type: k === 'commissioned_on' ? 'date' : 'text', value: m[k] || '' })]));
-  dialog({ title: `Machine ${m.serial}`, body: h('div', { class: 'form-grid' }, Object.entries(keys).map(([k, l]) => h('div', { class: 'field' }, h('label', { for: `me-${k}` }, l), inputs[k]))),
+  const { sel: projSel } = await projectSelect('me-project', m.project_id);
+  dialog({ title: `Machine ${m.serial}`, body: h('div', { class: 'form-grid' },
+    h('div', { class: 'field', style: { gridColumn: '1 / -1' } }, h('label', { for: 'me-project' }, 'Project'), projSel),
+    ...Object.entries(keys).map(([k, l]) => h('div', { class: 'field' }, h('label', { for: `me-${k}` }, l), inputs[k]))),
     actions: [{ label: 'Cancel' }, { label: 'Save', primary: true, onClick: async () => {
-      await patch(`/api/machines/${m.id}`, Object.fromEntries(Object.entries(inputs).map(([k, el]) => [k, el.value])));
+      const body = Object.fromEntries(Object.entries(inputs).map(([k, el]) => [k, el.value]));
+      body.project_id = projSel.value ? Number(projSel.value) : null;
+      await patch(`/api/machines/${m.id}`, body);
       toast('Saved', 'ok'); done();
     } }] });
 }
