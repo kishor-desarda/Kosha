@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // File details page and item (part master) page.
 import {
-  S, h, mount, clear, icon, get, post, patch, toast, fail, dialog, confirmDlg, stateChip, typeChip, fmtDate, ago, fmtSize,
+  S, h, mount, clear, icon, get, post, patch, del, toast, fail, dialog, confirmDlg, stateChip, typeChip, fmtDate, ago, fmtSize,
   fileUrl, downloadDoc, tabs, can, thumb, STATE_PLAIN, keepDraft,
 } from './core.js';
 import { openViewer } from './viewer.js';
@@ -122,7 +122,8 @@ function overview(c, d, reload) {
     Object.keys(tb).length ? h('div', null, h('h3', { style: { margin: '6px 0' } }, 'Title block'),
       h('dl', { class: 'props' }, Object.entries(tb).flatMap(([k, v]) => [h('dt', null, k.replace(/_/g, ' ')), h('dd', null, v)]))) : null,
     d.meta?.references?.length ? h('div', null, h('h3', { style: { margin: '6px 0' } }, `Referenced files (${d.meta.references.length})`),
-      h('div', { class: 'small mono' }, d.meta.references.join(', '))) : null);
+      h('div', { class: 'small mono' }, d.meta.references.join(', '))) : null,
+    docProjectsBox(d, reload));
   const right = it ? h('div', { class: 'col', style: { flex: '1 1 320px', gap: '12px' } },
     h('div', { class: 'row' }, h('h2', null, 'Part'), h('span', { class: 'spacer' }), h('a', { class: 'btn sm', href: `#/item/${it.id}` }, 'Open part')),
     h('dl', { class: 'props' }, [
@@ -141,6 +142,37 @@ function overview(c, d, reload) {
 }
 
 // What an accepted AI suggestion may not change for this person (the same rules as the Save button).
+function docProjectsBox(d, reload) {
+  const projs = d.projects || [];
+  const eng = can('engineer') && S.user.kind !== 'vendor';
+  const box = h('div', { class: 'col', style: { gap: '8px', marginTop: '6px' } },
+    h('h3', { style: { margin: '0' } }, `Projects (${projs.length})`),
+    projs.length ? h('div', { class: 'row wrap', style: { gap: '6px' } }, projs.map(p => h('span', { class: 'chip st-open', style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+      h('a', { href: `#/project/${p.id}`, class: 'mono', style: { color: 'inherit', textDecoration: 'none' }, title: p.name }, p.code),
+      eng && p.linked ? h('button', {
+        style: { border: 0, background: 'none', padding: 0, cursor: 'pointer', color: 'inherit', display: 'inline-flex' },
+        title: `Unlink from ${p.code}`, 'aria-label': `Unlink from ${p.code}`,
+        onclick: async () => { try { await del(`/api/projects/${p.id}/documents/${d.id}`); toast('Unlinked from project', 'ok'); reload(); } catch (e) { fail(e); } },
+      }, icon('x', 12)) : null)))
+      : h('div', { class: 'small muted' }, 'Not linked to any project yet.'));
+  if (eng) {
+    const sel = h('select', { class: 'input', style: { maxWidth: '280px' }, 'aria-label': 'Link to project' }, h('option', { value: '' }, 'Link to a project…'));
+    get('/api/projects?limit=500').then(r => {
+      const linked = new Set(projs.filter(x => x.linked).map(x => x.id));
+      for (const p of r.projects) {
+        if (linked.has(p.id)) continue;
+        sel.appendChild(h('option', { value: String(p.id) }, `${p.code}${p.name ? ` — ${p.name}` : ''}`));
+      }
+    }).catch(() => {});
+    const btn = h('button', { class: 'btn sm', onclick: async () => {
+      if (!sel.value) return;
+      try { await post(`/api/projects/${sel.value}/documents`, { document_id: d.id }); toast('Linked to project', 'ok'); reload(); } catch (e) { fail(e); }
+    } }, icon('link', 14), 'Link');
+    box.appendChild(h('div', { class: 'row wrap' }, sel, btn));
+  }
+  return box;
+}
+
 function lockedFor(it) {
   if (it.state !== 'released' || can('approver')) return {};
   const why = 'This part is released: only an approver can change its description or material, or start a new revision.';
