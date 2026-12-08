@@ -15,10 +15,12 @@ using Newtonsoft.Json.Linq;
 namespace Kosha.CadCore.Tests
 {
     /// <summary>A CAD program in memory: documents are real files in a temporary workspace.</summary>
-    public sealed class FakeCadHost : ICadHost, ICadHostWorkspace, ICadHostPdf
+    public sealed class FakeCadHost : ICadHost, ICadHostWorkspace, ICadHostPdf, ICadHostConfigurations
     {
         public readonly Dictionary<string, Dictionary<string, string>> Props = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
         public readonly Dictionary<string, List<CadDocument>> References = new Dictionary<string, List<CadDocument>>(StringComparer.OrdinalIgnoreCase);
+        public readonly Dictionary<string, List<CadConfigurationInfo>> Configurations = new Dictionary<string, List<CadConfigurationInfo>>(StringComparer.OrdinalIgnoreCase);
+        public readonly Dictionary<string, List<CadCutListItem>> CutLists = new Dictionary<string, List<CadCutListItem>>(StringComparer.OrdinalIgnoreCase);
         public readonly HashSet<string> Unsaved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public readonly List<string> Log = new List<string>();
         public CadDocument Active { get; set; }
@@ -62,6 +64,16 @@ namespace Kosha.CadCore.Tests
 
         public IList<CadDocument> ReferencedDocumentsDeepestFirst(CadDocument doc) =>
             References.TryGetValue(doc.Path, out var refs) ? refs : new List<CadDocument>();
+
+        public IList<CadConfigurationInfo> ReadConfigurations(CadDocument doc) =>
+            Configurations.TryGetValue(doc.Path, out var configurations)
+                ? new List<CadConfigurationInfo>(configurations)
+                : new List<CadConfigurationInfo>();
+
+        public IList<CadCutListItem> ReadCutList(CadDocument doc) =>
+            CutLists.TryGetValue(doc.Path, out var cutList)
+                ? new List<CadCutListItem>(cutList)
+                : new List<CadCutListItem>();
 
         public bool HasUnsavedChanges(CadDocument doc) => Unsaved.Contains(doc.Path);
 
@@ -121,6 +133,7 @@ namespace Kosha.CadCore.Tests
         {
             public int Id; public string Folder; public string FileName; public string Revision = "A"; public int Version = 1;
             public int? CheckedOutBy; public byte[] Content; public string State = "in_work"; public JObject Props; public JToken Structure;
+            public JToken Configurations; public JToken CutList;
             public byte[] DrawingPdf;
             public string Source;
         }
@@ -230,6 +243,8 @@ namespace Kosha.CadCore.Tests
                     doc.Props = props;
                     doc.Source = form["source"].Text;
                     doc.Structure = form.ContainsKey("structure") ? JToken.Parse(form["structure"].Text) : null;
+                    doc.Configurations = form.ContainsKey("configurations") ? JToken.Parse(form["configurations"].Text) : null;
+                    doc.CutList = form.ContainsKey("cut_list") ? JToken.Parse(form["cut_list"].Text) : null;
                     doc.DrawingPdf = form.ContainsKey("pdf") ? form["pdf"].Bytes : null;
                     doc.CheckedOutBy = form["keep_checked_out"].Text == "1" ? (int?)UserId : null;
                     var s = Summary(doc);

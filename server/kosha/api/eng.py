@@ -737,6 +737,78 @@ def addin_checkout(req: Req):
     return lifecycle.doc_summary(lifecycle.checkout(req.user, d["id"]), lifecycle.user_names())
 
 
+def _json_list(req: Req, name: str) -> list | None:
+    """An optional JSON list sent as a form field ('' and absent both mean none)."""
+    raw = req.b(name)
+    if not raw:
+        return None
+    if isinstance(raw, str):
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            raise bad(f"{name} must be JSON")
+    else:
+        value = raw
+    if not isinstance(value, list):
+        raise bad(f"{name} must be a JSON list")
+    return value
+
+
+def _configuration_items(user: dict, configurations: list, filename: str, primary_part_number: str,
+                         project_id: int | None) -> list[dict]:
+    """One Kosha item per configuration with its own part number, description, material, weight and properties."""
+    out = []
+    seen_pns: set[str] = set()
+    for cfg in configurations:
+        if not isinstance(cfg, dict):
+            continue
+        pn = str(cfg.get("part_number") or "").strip().upper()
+        if not pn or pn == (primary_part_number or "").upper() or cad_props._is_unresolved_cad_token(pn) or pn in seen_pns:
+            continue
+        seen_pns.add(pn)
+        name = str(cfg.get("name") or "").strip()
+        raw_props = cfg.get("props") if isinstance(cfg.get("props"), dict) else {}
+        mapped = cad_props.map_cad_properties(raw_props)
+        description = str(cfg.get("description") or mapped["standard"].get("description") or "").strip()
+        material = str(cfg.get("material") or mapped["standard"].get("material") or "").strip()
+        try:
+            weight = float(cfg.get("weight_kg"))
+        except (TypeError, ValueError):
+            weight = mapped["standard"].get("weight_kg")
+        props = {str(k)[:cad_props.MAX_KEY]: str(v)[:cad_props.MAX_VALUE]
+                 for k, v in mapped["custom"].items() if str(k).strip() and v not in (None, "")}
+        if name:
+            props["Configuration"] = name
+        props["SourceDocument"] = filename
+        with db.tx():
+            item = db.one("SELECT * FROM items WHERE part_number = ? COLLATE NOCASE", (pn,))
+            if item:
+                iid = item["id"]
+                merged = json.loads(item["props_json"] or "{}")
+                merged.update(props)
+                upd = {"props_json": json.dumps(merged), "updated_at": db.now()}
+                if description:
+                    upd["description"] = description
+                if material:
+                    upd["material"] = material
+                if weight is not None:
+                    upd["weight_kg"] = weight
+                db.update("items", iid, upd)
+            else:
+                iid = boms.ensure_item(pn, description, user["id"], material=material)
+                upd = {"props_json": json.dumps(props), "updated_at": db.now()}
+                if weight is not None:
+                    upd["weight_kg"] = weight
+                db.update("items", iid, upd)
+        if project_id:
+            projects.link_item(user, project_id, iid)
+        row = db.one("SELECT id, part_number, description, material, weight_kg, item_type, state FROM items "
+                     "WHERE id = ?", (iid,))
+        row["configuration"] = name
+        out.append(row)
+    return out
+
+
 @api("POST", "/api/addin/checkin", role="engineer")
 def addin_checkin(req: Req):
     """Check-in from a CAD add-in: file + properties + preview + mesh + assembly structure."""
@@ -756,6 +828,8 @@ def addin_checkin(req: Req):
             raise bad("props must be a JSON object of property names and values.")
     else:
         raw = {}
+    configurations = _json_list(req, "configurations")
+    cut_list = _json_list(req, "cut_list")
     mapped = cad_props.map_cad_properties(raw)
     props = dict(mapped["standard"])
     if mapped["custom"]:
@@ -779,11 +853,16 @@ def addin_checkin(req: Req):
         extra_meta["properties"] = {str(k)[:80]: str(v)[:500] for k, v in list(raw.items())[:200]}
     if structure is not None:
         extra_meta["structure"] = structure
+    if configurations is not None:
+        extra_meta["configurations"] = configurations
+    if cut_list is not None:
+        extra_meta["cut_list"] = cut_list
     if req.b("configuration"):
         extra_meta["configuration"] = req.b("configuration")
     d = lifecycle.checkin(req.user, fid, f.filename, f.file, req.b("comment") or "",
                          as_bool(req.b("keep_checked_out")), props, preview, viewer, extra_meta)
     out = lifecycle.doc_summary(d, lifecycle.user_names())
+    pid = None
     if mapped["project_code"]:      # the file names its project: keep the file and its part with that project
         pid = db.scalar("SELECT p.id FROM projects p WHERE p.code_key = ?" + access.scope().projects(),
                         (mapped["project_code"].upper(),))
@@ -791,11 +870,21 @@ def addin_checkin(req: Req):
             projects.link_document(req.user, pid, d["id"])
             if d["item_id"]:
                 projects.link_item(req.user, pid, d["item_id"])
+    if configurations:
+        out["configuration_items"] = _configuration_items(req.user, configurations, d["filename"],
+                                                          d["part_number"], pid)
     if structure and d["doc_type"] == "assembly" and d["item_id"]:
         b = db.one("SELECT state FROM boms WHERE item_id = ? AND revision = ?", (d["item_id"], d["revision"]))
         if not b or b["state"] != "released":
             try:
                 out["bom"] = boms.generate_from_document(req.user, d["id"])
+            except Exception as e:
+                out["bom_warning"] = getattr(e, "message", str(e))
+    if cut_list and d["doc_type"] == "part" and d["item_id"]:
+        b = db.one("SELECT state FROM boms WHERE item_id = ? AND revision = ?", (d["item_id"], d["revision"]))
+        if not b or b["state"] != "released":
+            try:
+                out["bom"] = boms.generate_from_cut_list(req.user, d["id"], cut_list)
             except Exception as e:
                 out["bom_warning"] = getattr(e, "message", str(e))
     out["writeback"] = cad_props.writeback_for_document(d["id"])

@@ -172,6 +172,10 @@ namespace Kosha.Client
             form.Add(new StringContent(JsonConvert.SerializeObject(r.Properties ?? new Dictionary<string, string>()), Encoding.UTF8), "props");
             if (!string.IsNullOrEmpty(r.Configuration)) form.Add(new StringContent(r.Configuration, Encoding.UTF8), "configuration");
             if (r.Structure != null) form.Add(new StringContent(JsonConvert.SerializeObject(r.Structure), Encoding.UTF8), "structure");
+            if (r.Configurations != null && r.Configurations.Count > 0)
+                form.Add(new StringContent(JsonConvert.SerializeObject(r.Configurations), Encoding.UTF8), "configurations");
+            if (r.CutList != null && r.CutList.Count > 0)
+                form.Add(new StringContent(JsonConvert.SerializeObject(r.CutList), Encoding.UTF8), "cut_list");
             if (r.PreviewPng != null && r.PreviewPng.Length > 0)
             {
                 var pc = new ByteArrayContent(r.PreviewPng);

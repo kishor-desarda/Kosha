@@ -572,6 +572,82 @@ namespace Kosha.CadCore.Tests
             Assert.That((string)drwAsm.Props["part_number"], Is.EqualTo("1002-000"));
             Assert.That(drwAsm.DrawingPdf, Is.Not.Null);
         }
+
+        [Test]
+        public async Task CheckIn_MultiConfigPartUploadsAllConfigurations()
+        {
+            var doc = host.Add(Ws("Products", "CFG-M10 BOLT.sldprt"), CadDocumentKind.Part);
+            host.Configurations[doc.Path] = new List<CadConfigurationInfo>
+            {
+                new CadConfigurationInfo
+                {
+                    Name = "M10x20", Material = "8.8", MassKg = 0.021,
+                    Properties = new Dictionary<string, string>
+                    {
+                        ["PartNo"] = "CFG-M10-20", ["Description"] = "HEX BOLT M10x20", ["Length"] = "20",
+                    },
+                },
+                new CadConfigurationInfo
+                {
+                    Name = "M10x30", Material = "8.8", MassKg = 0.028,
+                    Properties = new Dictionary<string, string>
+                    {
+                        ["PartNo"] = "CFG-M10-30", ["Description"] = "HEX BOLT M10x30", ["Length"] = "30",
+                    },
+                },
+            };
+
+            await session.CheckInAsync(await session.DescribeAsync(doc), "", "", "", false, false);
+
+            var saved = server.Find("Kosha/Products", "CFG-M10 BOLT.sldprt");
+            Assert.That(saved, Is.Not.Null);
+            Assert.That(saved.Configurations, Is.Not.Null);
+            Assert.That(saved.Configurations.Count(), Is.EqualTo(2));
+            Assert.That((string)saved.Configurations[0]["name"], Is.EqualTo("M10x20"));
+            Assert.That((string)saved.Configurations[0]["part_number"], Is.EqualTo("CFG-M10-20"));
+            Assert.That((string)saved.Configurations[0]["description"], Is.EqualTo("HEX BOLT M10x20"));
+            Assert.That((string)saved.Configurations[0]["material"], Is.EqualTo("8.8"));
+            Assert.That((double)saved.Configurations[0]["weight_kg"], Is.EqualTo(0.021));
+            Assert.That((string)saved.Configurations[0]["props"]["Length"], Is.EqualTo("20"));
+            Assert.That((string)saved.Configurations[1]["part_number"], Is.EqualTo("CFG-M10-30"));
+            Assert.That((string)saved.Configurations[1]["props"]["Length"], Is.EqualTo("30"));
+        }
+
+        [Test]
+        public async Task CheckIn_WeldmentPartUploadsCutList()
+        {
+            var doc = host.Add(Ws("Products", "CL-FRAME-100 WELDMENT.sldprt"), CadDocumentKind.Part,
+                props: new Dictionary<string, string> { ["PartNo"] = "CL-FRAME-100", ["Description"] = "WELDED FRAME" });
+            host.CutLists[doc.Path] = new List<CadCutListItem>
+            {
+                new CadCutListItem
+                {
+                    ItemNo = 1, PartNumber = "RAW-UPN120-1450", Description = "UPN 120", Material = "S355J2",
+                    LengthMm = 1450, Quantity = 2, MassKg = 19.4, Profile = "UPN 120",
+                },
+                new CadCutListItem
+                {
+                    ItemNo = 2, Description = "PLATE 10mm 200x150", Material = "S355J2",
+                    LengthMm = 200, Quantity = 4, MassKg = 2.35,
+                },
+            };
+
+            await session.CheckInAsync(await session.DescribeAsync(doc), "", "", "", false, false);
+
+            var saved = server.Find("Kosha/Products", "CL-FRAME-100 WELDMENT.sldprt");
+            Assert.That(saved, Is.Not.Null);
+            Assert.That(saved.CutList, Is.Not.Null);
+            Assert.That(saved.CutList.Count(), Is.EqualTo(2));
+            Assert.That((int)saved.CutList[0]["item_no"], Is.EqualTo(1));
+            Assert.That((string)saved.CutList[0]["part_number"], Is.EqualTo("RAW-UPN120-1450"));
+            Assert.That((string)saved.CutList[0]["material"], Is.EqualTo("S355J2"));
+            Assert.That((double)saved.CutList[0]["length_mm"], Is.EqualTo(1450));
+            Assert.That((int)saved.CutList[0]["qty"], Is.EqualTo(2));
+            Assert.That((double)saved.CutList[0]["mass_kg"], Is.EqualTo(19.4));
+            Assert.That((string)saved.CutList[0]["profile"], Is.EqualTo("UPN 120"));
+            Assert.That((string)saved.CutList[1]["description"], Is.EqualTo("PLATE 10mm 200x150"));
+            Assert.That((string)saved.CutList[1]["part_number"], Is.EqualTo(""));
+        }
     }
 
     public class SettingsAndRulesTests

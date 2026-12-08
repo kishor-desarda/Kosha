@@ -46,6 +46,28 @@ namespace Kosha.CadCore
         public bool IsVirtual { get; set; }
     }
 
+    /// <summary>One configuration of a multi-configuration part: its own properties, material and mass.</summary>
+    public sealed class CadConfigurationInfo
+    {
+        public string Name { get; set; }
+        public IDictionary<string, string> Properties { get; set; } = new Dictionary<string, string>();
+        public string Material { get; set; } = "";
+        public double? MassKg { get; set; }
+    }
+
+    /// <summary>One structural body of a weldment cut list.</summary>
+    public sealed class CadCutListItem
+    {
+        public int ItemNo { get; set; }
+        public string PartNumber { get; set; } = "";
+        public string Description { get; set; } = "";
+        public string Material { get; set; } = "";
+        public double? LengthMm { get; set; }
+        public int Quantity { get; set; } = 1;
+        public double? MassKg { get; set; }
+        public string Profile { get; set; } = "";
+    }
+
     /// <summary>
     /// What a CAD program must provide to the shared CAD core. One thin class per CAD program
     /// (SolidWorksHost, GstarCadHost, AutoCadHost ...). Every member is called on the CAD program's
@@ -105,5 +127,19 @@ namespace Kosha.CadCore
     {
         /// <summary>Exports a 2D drawing document to PDF bytes; returns null when unsupported or failed.</summary>
         byte[] ExportDrawingPdf(CadDocument doc);
+    }
+
+    /// <summary>
+    /// Optional capability for CAD hosts that read beyond the active configuration: every configuration of a
+    /// multi-configuration part, and the bodies a weldment folded into its cut list. A host that cannot read
+    /// either simply does not implement this interface, and the check-in sends neither.
+    /// </summary>
+    public interface ICadHostConfigurations
+    {
+        /// <summary>Every configuration with its own properties; empty for a document with a single configuration.</summary>
+        IList<CadConfigurationInfo> ReadConfigurations(CadDocument doc);
+
+        /// <summary>Non-empty weldment cut-list bodies; empty for a part that is not a weldment.</summary>
+        IList<CadCutListItem> ReadCutList(CadDocument doc);
     }
 }

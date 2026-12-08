@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using Kosha.CadCore;
 using SolidWorks.Interop.sldworks;
 using SolidWorks.Interop.swconst;
@@ -10,7 +12,7 @@ using SolidWorks.Interop.swconst;
 namespace Kosha.SolidWorks
 {
     /// <summary>SolidWorks answers for the shared CAD core. Called on SolidWorks' main thread only.</summary>
-    public sealed class SolidWorksHost : ICadHost, ICadHostWorkspace, ICadHostPdf
+    public sealed class SolidWorksHost : ICadHost, ICadHostWorkspace, ICadHostPdf, ICadHostConfigurations
     {
         readonly ISldWorks app;
 
@@ -68,6 +70,127 @@ namespace Kosha.SolidWorks
                 }
             }
             return result;
+        }
+
+        /// <summary>Every configuration of a multi-configuration part, with its own properties, material and mass.</summary>
+        public IList<CadConfigurationInfo> ReadConfigurations(CadDocument doc)
+        {
+            var rows = new List<CadConfigurationInfo>();
+            var model = M(doc);
+            if (model == null) return rows;
+            try
+            {
+                if (!(model.GetConfigurationNames() is object[] names) || names.Length <= 1) return rows;
+                foreach (var o in names)
+                {
+                    string name = Convert.ToString(o) ?? "";
+                    if (string.IsNullOrWhiteSpace(name)) continue;
+                    var props = Properties(model, name);
+                    props.TryGetValue("Mass", out string mass);
+                    rows.Add(new CadConfigurationInfo
+                    {
+                        Name = name,
+                        Properties = props,
+                        Material = Material(model, name),
+                        MassKg = ParseNumber(mass),
+                    });
+                }
+            }
+            catch (Exception) { }
+            return rows;
+        }
+
+        /// <summary>The bodies SolidWorks folded into a weldment part's cut list, one row each.</summary>
+        public IList<CadCutListItem> ReadCutList(CadDocument doc)
+        {
+            var rows = new List<CadCutListItem>();
+            var model = M(doc);
+            if (model == null || doc.Kind != CadDocumentKind.Part) return rows;
+            try
+            {
+                for (Feature feat = model.FirstFeature() as Feature; feat != null; feat = feat.GetNextFeature() as Feature)
+                {
+                    string type = "";
+                    try { type = feat.GetTypeName2(); } catch (Exception) { }
+                    if (!string.Equals(type, "CutListFolder", StringComparison.OrdinalIgnoreCase)) continue;
+                    bool suppressed = false;
+                    try { suppressed = feat.IsSuppressed(); } catch (Exception) { }
+                    if (suppressed) continue;
+                    var entry = CutListEntry(feat, rows.Count + 1);
+                    if (entry != null) rows.Add(entry);
+                }
+            }
+            catch (Exception) { }
+            return rows;
+        }
+
+        static CadCutListItem CutListEntry(Feature feat, int fallbackItemNo)
+        {
+            var props = FeatureProperties(feat);
+            string description = Prop(props, "DESCRIPTION", "Description");
+            string partNumber = Prop(props, "Number", "PartNo", "Part Number", "PartNumber");
+            string material = Prop(props, "MATERIAL", "Material");
+            string profile = Prop(props, "PROFILE", "Profile");
+            string length = Prop(props, "LENGTH", "Length");
+            string mass = Prop(props, "MASS", "Mass");
+            string quantity = Prop(props, "QUANTITY", "Quantity", "QTY");
+            if (description.Length == 0 && partNumber.Length == 0 && profile.Length == 0 && length.Length == 0)
+                return null;
+            int itemNo = fallbackItemNo;
+            if (int.TryParse(Prop(props, "ITEM NUMBER", "Item Number", "ITEM NO", "ItemNo"), out int number) && number > 0)
+                itemNo = number;
+            int qty = 1;
+            if (int.TryParse(quantity, out int q) && q > 0) qty = q;
+            return new CadCutListItem
+            {
+                ItemNo = itemNo,
+                PartNumber = partNumber,
+                Description = description,
+                Material = material,
+                LengthMm = ParseNumber(length),
+                Quantity = qty,
+                MassKg = ParseNumber(mass),
+                Profile = profile,
+            };
+        }
+
+        static Dictionary<string, string> FeatureProperties(Feature feat)
+        {
+            var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                var mgr = feat.CustomPropertyManager;
+                if (!(mgr?.GetNames() is object[] names)) return result;
+                foreach (var n in names)
+                {
+                    string name = Convert.ToString(n) ?? "";
+                    if (name.Length == 0) continue;
+                    mgr.Get6(name, false, out string val, out string resolved, out bool _, out bool _);
+                    string value = string.IsNullOrEmpty(resolved) ? val : resolved;
+                    if (!string.IsNullOrWhiteSpace(value)) result[name] = value.Trim();
+                }
+            }
+            catch (Exception) { }
+            return result;
+        }
+
+        static string Prop(IDictionary<string, string> props, params string[] names)
+        {
+            foreach (var name in names)
+                if (props.TryGetValue(name, out string value) && !string.IsNullOrWhiteSpace(value)) return value.Trim();
+            return "";
+        }
+
+        static readonly Regex NumberPattern = new Regex(@"[-+]?\d+(?:[.,]\d+)?", RegexOptions.CultureInvariant);
+
+        static double? ParseNumber(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return null;
+            var match = NumberPattern.Match(text);
+            if (!match.Success) return null;
+            string number = match.Value;
+            number = number.Contains(",") && number.Contains(".") ? number.Replace(",", "") : number.Replace(',', '.');
+            return double.TryParse(number, NumberStyles.Float, CultureInfo.InvariantCulture, out double value) ? value : null;
         }
 
         static string ResolveSwToken(ModelDoc2 doc, string value)

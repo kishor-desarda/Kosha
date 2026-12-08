@@ -446,6 +446,18 @@ namespace Kosha.CadCore
             };
             if (doc.Kind == CadDocumentKind.Assembly)
                 request.Structure = host.ReadStructure(doc).Select(ToLine).ToList();
+            if (host is ICadHostConfigurations configurationsHost)
+            {
+                var configurations = configurationsHost.ReadConfigurations(doc);
+                if (configurations != null && configurations.Count > 1)
+                    request.Configurations = configurations.Select(ToConfigurationLine).ToList();
+                if (doc.Kind == CadDocumentKind.Part)
+                {
+                    var cutList = configurationsHost.ReadCutList(doc);
+                    if (cutList != null && cutList.Count > 0)
+                        request.CutList = cutList.Select(ToCutListLine).ToList();
+                }
+            }
             if (request.File == null || request.File.Length == 0)
                 throw new KoshaException("Could not read " + doc.FileName + " from disk, so it was not checked in.", 0, "read_failed");
             var result = await api.CheckInAsync(request);
@@ -1038,6 +1050,28 @@ namespace Kosha.CadCore
             Material = c.Material ?? "",
             Quantity = c.Quantity,
             IsVirtual = c.IsVirtual,
+        };
+
+        static ConfigurationLine ToConfigurationLine(CadConfigurationInfo c) => new ConfigurationLine
+        {
+            Name = c.Name ?? "",
+            PartNumber = PartNumbers.PartNumberOf(c.Properties, ""),
+            Description = PartNumbers.DescriptionOf(c.Properties, ""),
+            Material = c.Material ?? "",
+            WeightKg = c.MassKg,
+            Properties = c.Properties != null ? new Dictionary<string, string>(c.Properties) : new Dictionary<string, string>(),
+        };
+
+        static CutListLine ToCutListLine(CadCutListItem c) => new CutListLine
+        {
+            ItemNo = c.ItemNo,
+            PartNumber = c.PartNumber ?? "",
+            Description = c.Description ?? "",
+            Material = c.Material ?? "",
+            LengthMm = c.LengthMm,
+            Quantity = c.Quantity > 0 ? c.Quantity : 1,
+            MassKg = c.MassKg,
+            Profile = c.Profile ?? "",
         };
     }
 }

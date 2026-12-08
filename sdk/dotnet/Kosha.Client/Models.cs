@@ -70,6 +70,30 @@ namespace Kosha.Client
         [JsonProperty("virtual")] public bool IsVirtual { get; set; }
     }
 
+    /// <summary>One configuration of a multi-configuration part, as its own part in Kosha.</summary>
+    public sealed class ConfigurationLine
+    {
+        [JsonProperty("name")] public string Name { get; set; }
+        [JsonProperty("part_number")] public string PartNumber { get; set; }
+        [JsonProperty("description")] public string Description { get; set; }
+        [JsonProperty("material")] public string Material { get; set; }
+        [JsonProperty("weight_kg")] public double? WeightKg { get; set; }
+        [JsonProperty("props")] public Dictionary<string, string> Properties { get; set; } = new Dictionary<string, string>();
+    }
+
+    /// <summary>One structural body of a weldment cut list, as a line of the part's engineering BOM.</summary>
+    public sealed class CutListLine
+    {
+        [JsonProperty("item_no")] public int ItemNo { get; set; }
+        [JsonProperty("part_number")] public string PartNumber { get; set; }
+        [JsonProperty("description")] public string Description { get; set; }
+        [JsonProperty("material")] public string Material { get; set; }
+        [JsonProperty("length_mm")] public double? LengthMm { get; set; }
+        [JsonProperty("qty")] public int Quantity { get; set; } = 1;
+        [JsonProperty("mass_kg")] public double? MassKg { get; set; }
+        [JsonProperty("profile")] public string Profile { get; set; }
+    }
+
     /// <summary>Everything sent with one check-in.</summary>
     public sealed class CheckinRequest
     {
@@ -78,6 +102,8 @@ namespace Kosha.Client
         public byte[] File { get; set; }
         public Dictionary<string, string> Properties { get; set; } = new Dictionary<string, string>();
         public List<StructureLine> Structure { get; set; }
+        public List<ConfigurationLine> Configurations { get; set; }
+        public List<CutListLine> CutList { get; set; }
         public byte[] PreviewPng { get; set; }
         public byte[] MeshStl { get; set; }
         public byte[] DrawingPdf { get; set; }
