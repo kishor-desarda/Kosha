@@ -294,8 +294,34 @@ async function rules(body) {
 }
 
 async function cad(body) {
-  const s = await get('/api/settings');
+  const [s, mapping] = await Promise.all([
+    get('/api/settings'),
+    get('/api/addin/property-map').catch(() => ({ standard_map: {}, make_buy_values: {}, writeback_map: {} })),
+  ]);
   const st = s.dwg_converter;
+  const pm = mapping && typeof mapping === 'object' ? mapping : {};
+  const asText = obj => Object.entries(obj || {}).map(([k, v]) => `${k} = ${v}`).join('\n');
+  const asMap = text => {
+    const out = {};
+    for (const line of text.split('\n')) {
+      const at = line.indexOf('=');
+      if (at < 0) continue;
+      const key = line.slice(0, at).trim();
+      if (key) out[key] = line.slice(at + 1).trim();
+    }
+    return out;
+  };
+  const stdMap = h('textarea', { class: 'input mono', id: 'cad-pm-standard', rows: 5, value: asText(pm.standard_map), spellcheck: 'false' });
+  const makeBuy = h('textarea', { class: 'input mono', id: 'cad-pm-make-buy', rows: 4, value: asText(pm.make_buy_values), spellcheck: 'false' });
+  const writeBack = h('textarea', { class: 'input mono', id: 'cad-pm-writeback', rows: 5, value: asText(pm.writeback_map), spellcheck: 'false' });
+  const saveMapping = async () => {
+    try {
+      await put('/api/addin/property-map', {
+        standard_map: asMap(stdMap.value), make_buy_values: asMap(makeBuy.value), writeback_map: asMap(writeBack.value),
+      });
+      toast('Saved', 'ok');
+    } catch (e) { fail(e); }
+  };
   mount(body, h('div', { class: 'col', style: { gap: '14px', maxWidth: '820px' } },
     h('h2', null, 'DWG previews (AutoCAD and GStarCAD)'),
     st.oda || st.libredwg ? h('div', { class: 'banner ok' }, icon('check'), h('div', null, `DWG conversion is available: ${st.oda || st.libredwg}`))
@@ -303,7 +329,16 @@ async function cad(body) {
     h('p', { class: 'muted' }, 'After installing a converter, regenerate previews for files that were added before.'),
     h('div', null, h('button', { class: 'btn', onclick: async () => { try { await post('/api/documents/reprocess-all'); toast('Regenerating previews in the background', 'ok'); } catch (e) { fail(e); } } }, icon('refresh', 16), 'Regenerate previews')),
     h('h2', null, 'SolidWorks'),
-    h('p', { class: 'muted', style: { margin: 0, lineHeight: 1.5 } }, 'Install Kosha add-in on each SolidWorks 2021 PC (see addins/solidworks/README.md). It checks files in with their custom properties, a 3D model for the viewer and the assembly structure for the BOM. Files added through the browser show the preview image SolidWorks embeds, when one is present.')));
+    h('p', { class: 'muted', style: { margin: 0, lineHeight: 1.5 } }, 'Install Kosha add-in on each SolidWorks 2021 PC (see addins/solidworks/README.md). It checks files in with their custom properties, a 3D model for the viewer and the assembly structure for the BOM. Files added through the browser show the preview image SolidWorks embeds, when one is present.'),
+    h('h2', null, 'CAD property mapping'),
+    h('p', { class: 'muted', style: { margin: 0, lineHeight: 1.5 } }, 'Maps CAD custom property names (SolidWorks, AutoCAD, GStarCAD) to Kosha standard fields on check-in. All other CAD properties are preserved automatically on the part.'),
+    h('div', { class: 'field' }, h('label', { for: 'cad-pm-standard' }, 'Standard field mapping'), stdMap,
+      h('span', { class: 'hint' }, 'One per line, as CAD property = Kosha field. For example number = part_number, parttype = make_buy, unitofmeasure = uom, project = project.')),
+    h('div', { class: 'field' }, h('label', { for: 'cad-pm-make-buy' }, 'Make / Buy values'), makeBuy,
+      h('span', { class: 'hint' }, 'One per line, as CAD value = make or buy. For example manufactured = make, purchased = buy.')),
+    h('div', { class: 'field' }, h('label', { for: 'cad-pm-writeback' }, 'Write-back to CAD'), writeBack,
+      h('span', { class: 'hint' }, 'One per line, as Kosha field = CAD property name. For example part_number = Number, revision = Revision, project = Project, approved_by = ApprovedBy.')),
+    h('div', null, h('button', { class: 'btn primary', onclick: saveMapping }, icon('check', 16), 'Save property mapping'))));
 }
 
 async function audit(body) {

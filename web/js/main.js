@@ -16,6 +16,7 @@ import { renderProducts, renderConfig, renderVariant } from './config.js';
 import { renderTransmittals } from './transmittals.js';
 import { renderCommon } from './common.js';
 import { renderAdmin, renderSearch } from './admin.js';
+import { renderAddin } from './addin.js';
 import { renderLibrary } from './library.js';
 import { renderDeviations, renderDeviation } from './deviations.js';
 import { renderQuality, renderNcr, renderCapa, renderFmea } from './quality.js';
@@ -85,6 +86,7 @@ const ROUTES = [
   [/^#\/library$/, 'library', () => renderLibrary],
   [/^#\/admin$/, 'admin', () => renderAdmin],
   [/^#\/search$/, 'search', () => renderSearch],
+  [/^#\/addin$/, 'kosha', () => renderAddin],
   [/^#\/inputs$/, 'inputs', () => renderInputs],
   [/^#\/input\/(\d+)$/, 'inputs', () => renderInput],
   [/^#\/projects$/, 'projects', () => renderProjects],
@@ -353,6 +355,9 @@ async function route() {
   closeViewer();
   document.querySelectorAll('dialog[open]').forEach(d => { d.close(); d.remove(); });
   const hash = location.hash || '#/home';
+  // The WebView2 Task Pane gets the compact layout: no rail, no top bar, no pinned strip.
+  const cadPane = hash.split('?')[0] === '#/addin' || hash.includes('pane=1') || Boolean(window.koshaHost?.isCadPane);
+  document.body.classList.toggle('cad-pane', cadPane);
   if (await returnFromSso(hash)) return;
   if (hash.startsWith('#/share/')) {          // a share link opened by someone outside the company: no sign-in
     shell = null;

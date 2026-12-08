@@ -10,7 +10,7 @@ using SolidWorks.Interop.swconst;
 namespace Kosha.SolidWorks
 {
     /// <summary>SolidWorks answers for the shared CAD core. Called on SolidWorks' main thread only.</summary>
-    public sealed class SolidWorksHost : ICadHost
+    public sealed class SolidWorksHost : ICadHost, ICadHostWorkspace
     {
         readonly ISldWorks app;
 
@@ -72,8 +72,16 @@ namespace Kosha.SolidWorks
 
         public void WriteProperty(CadDocument doc, string name, string value)
         {
-            var mgr = M(doc).Extension.get_CustomPropertyManager("");
-            mgr.Add3(name, (int)swCustomInfoType_e.swCustomInfoText, value, (int)swCustomPropertyAddOption_e.swCustomPropertyReplaceValue);
+            if (doc == null || string.IsNullOrEmpty(name)) return;
+            try
+            {
+                var mgr = M(doc).Extension.get_CustomPropertyManager("");
+                if (mgr == null) return;
+                // An empty value is allowed: it clears the property. Never let a COM failure reach SolidWorks.
+                mgr.Add3(name, (int)swCustomInfoType_e.swCustomInfoText, value ?? "",
+                         (int)swCustomPropertyAddOption_e.swCustomPropertyReplaceValue);
+            }
+            catch (Exception) { }
         }
 
         public string ReadMaterial(CadDocument doc) => Material(M(doc), ActiveConfiguration(doc));
@@ -160,6 +168,21 @@ namespace Kosha.SolidWorks
             return M(doc).Save3((int)swSaveAsOptions_e.swSaveAsOptions_Silent, ref e, ref w);
         }
 
+        /// <summary>Saves the open document under another path (Save As, not a copy: the document stays open there).</summary>
+        public bool SaveAs(CadDocument doc, string targetPath)
+        {
+            if (doc == null || string.IsNullOrEmpty(targetPath)) return false;
+            try
+            {
+                string dir = Path.GetDirectoryName(targetPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                int errors = 0, warnings = 0;
+                return M(doc).Extension.SaveAs(targetPath, (int)swSaveAsVersion_e.swSaveAsCurrentVersion,
+                    (int)swSaveAsOptions_e.swSaveAsOptions_Silent, null, ref errors, ref warnings);
+            }
+            catch (Exception) { return false; }
+        }
+
         public byte[] ExportPreviewPng(CadDocument doc) => ExportCopy(doc, ".png");
 
         public byte[] ExportMeshStl(CadDocument doc)
@@ -213,6 +236,34 @@ namespace Kosha.SolidWorks
                      : kind == CadDocumentKind.Drawing ? (int)swDocumentTypes_e.swDocDRAWING : (int)swDocumentTypes_e.swDocPART;
             int errs = 0, warns = 0;
             return Wrap(app.OpenDoc6(path, type, (int)swOpenDocOptions_e.swOpenDocOptions_Silent, "", ref errs, ref warns));
+        }
+
+        /// <summary>Inserts a part or assembly file into the active assembly, opening it silently first when needed.</summary>
+        public bool InsertComponent(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+            try
+            {
+                if (!(app.ActiveDoc is ModelDoc2 active) || !(active is AssemblyDoc asm)) return false;
+                string activeTitle = active.GetTitle();
+                int docType = Path.GetExtension(path).Equals(".sldasm", StringComparison.OrdinalIgnoreCase)
+                    ? (int)swDocumentTypes_e.swDocASSEMBLY
+                    : (int)swDocumentTypes_e.swDocPART;
+                if (app.GetOpenDocumentByName(path) == null)
+                {
+                    int openErrors = 0, openWarnings = 0;
+                    app.OpenDoc6(path, docType, (int)swOpenDocOptions_e.swOpenDocOptions_Silent, "", ref openErrors, ref openWarnings);
+                    if (!string.IsNullOrEmpty(activeTitle))
+                    {
+                        int activateErrors = 0;
+                        app.ActivateDoc3(activeTitle, false, (int)swRebuildOnActivation_e.swDontRebuildActiveDoc, ref activateErrors);
+                    }
+                }
+                var comp = asm.AddComponent5(path, (int)swAddComponentConfigOptions_e.swAddComponentConfigOptions_CurrentSelectedConfig,
+                    "", false, "", 0.0, 0.0, 0.0);
+                return comp != null;
+            }
+            catch (Exception) { return false; }
         }
     }
 }

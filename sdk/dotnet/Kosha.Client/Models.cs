@@ -36,6 +36,7 @@ namespace Kosha.Client
         [JsonProperty("latest_sha")] public string LatestSha { get; set; }
         [JsonProperty("actions")] public Dictionary<string, ActionCheck> Actions { get; set; } = new Dictionary<string, ActionCheck>();
         [JsonProperty("bom")] public object Bom { get; set; }
+        [JsonProperty("writeback")] public Dictionary<string, string> Writeback { get; set; }
 
         public ActionCheck Action(string name) =>
             Actions != null && Actions.TryGetValue(name, out var a) && a != null ? a : new ActionCheck { Ok = false, Why = "" };

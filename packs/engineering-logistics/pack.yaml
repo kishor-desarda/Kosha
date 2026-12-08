@@ -1,0 +1,180 @@
+# SPDX-License-Identifier: CC-BY-4.0
+id: engineering-logistics
+name: Engineering, procurement and logistics (ILS / LRCS)
+version: "1.0.0"
+licence: CC-BY-4.0
+description: >-
+  Generic pack adding extended engineering, procurement, reliability (MTBF/MTTR) and spare-parts
+  logistics (LRCS / NATO codification) item fields for industrial, marine and defence machinery.
+
+# Extra item fields. Kosha keeps their values with the item and shows them in the order listed here.
+fields:
+  - key: description_en
+    label: English description
+    type: text
+    max_length: 500
+    hint: "English-language description of the part for catalogues and logistics documents."
+  - key: part_type
+    label: Part type
+    type: choice
+    choices: [{code: Manufactured, name: Manufactured}, {code: Purchased, name: Purchased}]
+    hint: "Manufactured means the company makes the part; purchased means it is bought in."
+  - key: fabrication
+    label: Fabrication process
+    type: text
+    hint: "Main process, for example machining, casting, forging or fabrication."
+  - key: standard_ref
+    label: Standard reference
+    type: text
+    hint: "Standard or specification the part is made to."
+  - key: material_specification
+    label: Material specification
+    type: text
+    hint: "Material grade and condition, for example S355J2+N or 316L."
+  - key: finish
+    label: Surface finish
+    type: text
+    hint: "Coating, plating or surface treatment."
+  - key: supplier
+    label: Supplier
+    type: text
+    hint: "Company that supplies the part."
+  - key: supplier_reference
+    label: Supplier reference
+    type: text
+    hint: "The supplier's own part or catalogue number."
+  - key: manufacturer
+    label: Manufacturer
+    type: text
+    hint: "Company that makes the part, if different from the supplier."
+  - key: ncage
+    label: NCAGE
+    type: text
+    max_length: 5
+    pattern: "^[A-Z0-9]{4}[0-9]$"
+    hint: "Five-character NATO Commercial and Government Entity code: four letters or digits, then a digit."
+  - key: nsn
+    label: NSN
+    type: text
+    max_length: 16
+    pattern: "^[0-9]{4}-?[0-9]{2}-?[0-9]{3}-?[0-9]{4}$"
+    hint: "NATO Stock Number: 13 digits, written for example 1234-56-789-0123."
+  - key: drawn_by
+    label: Drawn by
+    type: text
+    hint: "Person who made the drawing."
+  - key: checked_by
+    label: Checked by
+    type: text
+    hint: "Person who checked the drawing."
+  - key: approved_by
+    label: Approved by
+    type: text
+    hint: "Person who approved the drawing."
+  - key: notes
+    label: Engineering notes
+    type: text
+    hint: "Free text for decisions, tolerances and other engineering notes."
+  - key: mtbf_h
+    label: MTBF (hours)
+    type: decimal
+    unit: h
+    min: 0
+    places: 2
+    hint: "Mean time between failures, in hours."
+  - key: mttr_h
+    label: MTTR (hours)
+    type: decimal
+    unit: h
+    min: 0
+    places: 2
+    hint: "Mean time to repair, in hours."
+  - key: lrcs_include
+    label: Include in LRCS
+    type: choice
+    choices: [{code: "Yes", name: "Yes"}, {code: "No", name: "No"}]
+    hint: "Whether this item is included in the LRCS spare-parts list."
+  - key: lrcs_oem_part_number
+    label: LRCS OEM part number
+    type: text
+    hint: "The original equipment maker's part number."
+  - key: lrcs_oem_manufacturer
+    label: LRCS OEM manufacturer
+    type: text
+    hint: "The original equipment maker's name."
+  - key: lrcs_oem_ncage
+    label: LRCS OEM NCAGE
+    type: text
+    max_length: 5
+    pattern: "^[A-Z0-9]{4}[0-9]$"
+    hint: "Five-character NCAGE code of the original equipment maker."
+  - key: lrcs_contractor_reference
+    label: LRCS contractor reference
+    type: text
+    hint: "The contractor's reference for this item."
+  - key: lrcs_exploded_drawing
+    label: LRCS exploded drawing
+    type: text
+    hint: "Drawing that shows the item in an exploded view."
+  - key: lrcs_exploded_item
+    label: LRCS exploded item
+    type: text
+    hint: "Item number of the part on the exploded drawing."
+  - key: lrcs_spare_on_board_60d
+    label: Spares on board (60d)
+    type: int
+    min: 0
+    hint: "Quantity of spares to carry on board to cover 60 days of operation."
+  - key: lrcs_spare_base_1y
+    label: Spares at base (1y)
+    type: int
+    min: 0
+    hint: "Quantity of spares to hold at the base to cover one year."
+  - key: lrcs_spare_set_to_work
+    label: Spares set-to-work
+    type: int
+    min: 0
+    hint: "Quantity of spares set to work with the equipment."
+  - key: lrcs_loe
+    label: LRCS Level of Equipment
+    type: text
+    hint: "Level-of-equipment code used in the LRCS analysis."
+  - key: lrcs_rc
+    label: LRCS Reliability Code
+    type: text
+    hint: "Reliability code used in the LRCS analysis."
+  - key: lrcs_dc
+    label: LRCS Repair/Discard Code
+    type: text
+    hint: "Repair-or-discard code: whether a failed item is repaired or discarded."
+  - key: lrcs_ec
+    label: LRCS Essentiality Code
+    type: text
+    hint: "Essentiality code: how essential the item is to the equipment."
+  - key: lrcs_oc
+    label: LRCS Operational Code
+    type: text
+    hint: "Operational code used in the LRCS analysis."
+  - key: lrcs_dimensions
+    label: LRCS dimensions
+    type: text
+    hint: "Dimensions as written in the LRCS data, with units."
+  - key: lrcs_unit_price_eur
+    label: LRCS unit price (EUR)
+    type: decimal
+    unit: EUR
+    min: 0
+    places: 2
+    hint: "Unit price in euro used in the LRCS data."
+  - key: lrcs_remarks
+    label: LRCS remarks
+    type: text
+    hint: "Free text for remarks on the LRCS entry."
+  - key: lrcs_task
+    label: LRCS maintenance task
+    type: text
+    hint: "Maintenance task or operation this item supports."
+  - key: lrcs_natosheet
+    label: LRCS NATO sheet
+    type: text
+    hint: "Reference of the NATO codification sheet or data record."

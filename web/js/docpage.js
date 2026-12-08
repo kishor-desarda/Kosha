@@ -294,6 +294,78 @@ function releaseWithReason(d, A, doAct) {
 }
 
 // ------------------------------------------------------------------ item page
+// Custom and CAD properties kept with the part as name = value. Engineers edit them here; everyone else reads them.
+function customPropsPanel(it, reload) {
+  const editable = can('engineer');
+  const props = { ...(it.props || {}) };
+  const text = v => (v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v));
+  let filter = '';
+  const title = h('h2');
+  const filterInput = h('input', { class: 'input', type: 'search', placeholder: 'Filter properties…', 'aria-label': 'Filter properties' });
+  filterInput.addEventListener('input', () => { filter = filterInput.value; drawTable(); });
+  const filterBox = h('div', { style: { maxWidth: '360px' } });
+  const tableBox = h('div');
+  const foot = h('div', { class: 'col', style: { gap: '10px' } });
+  const addName = editable ? h('input', { class: 'input mono', placeholder: 'Property name', 'aria-label': 'New property name' }) : null;
+  const addValue = editable ? h('input', { class: 'input', placeholder: 'Value', 'aria-label': 'New property value' }) : null;
+  const add = () => {
+    const name = addName.value.trim();
+    if (!name) { toast('Write the property name first.', 'err'); return; }
+    props[name] = addValue.value;
+    addName.value = '';
+    addValue.value = '';
+    filter = '';
+    filterInput.value = '';
+    draw();
+  };
+  const save = h('button', { class: 'btn primary', onclick: async () => {
+    const updated = {};
+    for (const [k, v] of Object.entries(props)) if (k.trim()) updated[k.trim()] = text(v);
+    try {
+      save.disabled = true;
+      await patch(`/api/items/${it.id}`, { props: updated, replace_props: true });
+      toast('Saved', 'ok');
+      reload();
+    } catch (e) { fail(e); } finally { save.disabled = false; }
+  } }, 'Save custom properties');
+
+  const drawTable = () => {
+    const keys = Object.keys(props).sort((a, b) => a.localeCompare(b));
+    const needle = filter.trim().toLowerCase();
+    const shown = needle ? keys.filter(k => k.toLowerCase().includes(needle) || text(props[k]).toLowerCase().includes(needle)) : keys;
+    if (!keys.length) { mount(tableBox, h('div', { class: 'empty', style: { padding: '18px 8px' } }, 'No custom or CAD properties recorded yet.')); return; }
+    if (!shown.length) { mount(tableBox, h('div', { class: 'empty', style: { padding: '18px 8px' } }, `No properties match “${filter.trim()}”.`)); return; }
+    mount(tableBox, h('table', { class: 'tbl' },
+      h('thead', null, h('tr', null, h('th', null, 'Property'), h('th', null, 'Value'), editable ? h('th', null, '') : null)),
+      h('tbody', null, shown.map(k => h('tr', null,
+        h('td', { class: 'mono' }, k),
+        h('td', null, editable
+          ? h('input', { class: 'input', value: text(props[k]), 'aria-label': `Value of ${k}`, oninput: e => { props[k] = e.currentTarget.value; } })
+          : text(props[k])),
+        editable ? h('td', { class: 'nowrap', style: { width: '48px' } }, h('button', {
+          class: 'btn sm ghost', title: `Remove ${k}`, 'aria-label': `Remove ${k}`,
+          onclick: () => { delete props[k]; draw(); },
+        }, icon('x', 14))) : null)))));
+  };
+
+  const draw = () => {
+    title.textContent = `Custom & CAD properties (${Object.keys(props).length})`;
+    mount(filterBox, Object.keys(props).length ? filterInput : null);
+    drawTable();
+    if (editable) {
+      mount(foot,
+        h('div', { class: 'row wrap' }, addName, addValue, h('button', { class: 'btn', onclick: add }, icon('plus', 14), 'Add property')),
+        h('div', null, save));
+    }
+  };
+
+  const section = h('section', { class: 'panel' },
+    h('div', { class: 'panel-h' }, title),
+    h('div', { class: 'panel-b col', style: { gap: '10px' } }, filterBox, tableBox, foot));
+  draw();
+  return section;
+}
+
 export async function renderItem(container, [id], _p, { setTitle }) {
   const load = async () => {
     const r = await get(`/api/items/${id}`);
@@ -329,6 +401,7 @@ export async function renderItem(container, [id], _p, { setTitle }) {
             try { await patch(`/api/items/${it.id}`, body); toast('Saved', 'ok'); load(); } catch (e) { fail(e); }
           } }, 'Save')) : null,
           classifyBox('item', it.id, { onApplied: load, locked: lockedFor(it) }))),     // AI suggestions, only when switched on
+        customPropsPanel(it, load),
         masterPanel(r, load),
         oemPanel(r, load),
         h('section', { class: 'panel' }, h('div', { class: 'panel-h' }, h('h2', null, `Files (${r.documents.length})`)),

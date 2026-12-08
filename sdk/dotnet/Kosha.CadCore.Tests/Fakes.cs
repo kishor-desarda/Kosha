@@ -15,7 +15,7 @@ using Newtonsoft.Json.Linq;
 namespace Kosha.CadCore.Tests
 {
     /// <summary>A CAD program in memory: documents are real files in a temporary workspace.</summary>
-    public sealed class FakeCadHost : ICadHost
+    public sealed class FakeCadHost : ICadHost, ICadHostWorkspace
     {
         public readonly Dictionary<string, Dictionary<string, string>> Props = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
         public readonly Dictionary<string, List<CadDocument>> References = new Dictionary<string, List<CadDocument>>(StringComparer.OrdinalIgnoreCase);
@@ -40,18 +40,25 @@ namespace Kosha.CadCore.Tests
 
         public void WriteProperty(CadDocument doc, string name, string value)
         {
-            Props[doc.Path][name] = value;
+            if (!Props.TryGetValue(doc.Path, out var props)) Props[doc.Path] = props = new Dictionary<string, string>();
+            props[name] = value;
             Unsaved.Add(doc.Path);
         }
 
         public string ActiveConfiguration(CadDocument doc) => "Default";
-        public string ReadMaterial(CadDocument doc) => Props[doc.Path].TryGetValue("Material", out var m) ? m : "";
+        public string ReadMaterial(CadDocument doc) =>
+            Props.TryGetValue(doc.Path, out var p) && p.TryGetValue("Material", out var m) ? m : "";
         public CadPhysical ReadPhysical(CadDocument doc) =>
             new CadPhysical { MassKg = 1.5, VolumeMm3 = 190000, AreaMm2 = 22000, BoxMm = new double[] { 220, 120, 80 } };
 
         public IList<CadComponent> ReadStructure(CadDocument doc) =>
             (References.TryGetValue(doc.Path, out var refs) ? refs : new List<CadDocument>())
-            .Select(r => new CadComponent { Path = r.Path, Properties = Props[r.Path], Quantity = 2 }).ToList();
+            .Select(r => new CadComponent
+            {
+                Path = r.Path,
+                Properties = Props.TryGetValue(r.Path, out var props) ? props : new Dictionary<string, string>(),
+                Quantity = 2,
+            }).ToList();
 
         public IList<CadDocument> ReferencedDocumentsDeepestFirst(CadDocument doc) =>
             References.TryGetValue(doc.Path, out var refs) ? refs : new List<CadDocument>();
@@ -77,6 +84,25 @@ namespace Kosha.CadCore.Tests
             Active = new CadDocument(path, Path.GetFileName(path), kind, null);
             return Active;
         }
+
+        /// <summary>Saves a copy under another path; properties and references follow the document.</summary>
+        public bool SaveAs(CadDocument doc, string targetPath)
+        {
+            Log.Add("saveas " + Path.GetFileName(targetPath));
+            string dir = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.Copy(doc.Path, targetPath, true);
+            if (Props.TryGetValue(doc.Path, out var props)) Props[targetPath] = new Dictionary<string, string>(props);
+            if (References.TryGetValue(doc.Path, out var refs)) References[targetPath] = new List<CadDocument>(refs);
+            Unsaved.Remove(doc.Path);
+            return true;
+        }
+
+        public bool InsertComponent(string path)
+        {
+            Log.Add("insert " + Path.GetFileName(path));
+            return true;
+        }
     }
 
     public sealed class YesPrompts : IUserPrompts
@@ -98,6 +124,9 @@ namespace Kosha.CadCore.Tests
 
         public readonly List<Doc> Docs = new List<Doc>();
         public readonly List<string> Calls = new List<string>();
+        /// <summary>Values the server asks the add-in to write back into every file, like the real property map.</summary>
+        public readonly Dictionary<string, string> ServerWriteback = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        public readonly List<string> NumberPrefixes = new List<string>();
         public int UserId = 7;
         public bool Offline;
         int nextNumber = 1;
@@ -145,6 +174,7 @@ namespace Kosha.CadCore.Tests
             {
                 ["checkout"] = d.CheckedOutBy == null ? (object)new { ok = true } : new { ok = false, why = "Checked out by someone else." },
             },
+            writeback = ServerWriteback.Count == 0 ? null : ServerWriteback,
         });
 
         static HttpResponseMessage Json(object o, HttpStatusCode code = HttpStatusCode.OK) =>
@@ -202,8 +232,18 @@ namespace Kosha.CadCore.Tests
                     if (doc.Structure != null) s["bom"] = JObject.FromObject(new { id = 1 });
                     return Json(s);
                 }
+                case "/api/addin/writeback":
+                {
+                    var doc = Docs.FirstOrDefault(x => x.Id.ToString() == q["document_id"]);
+                    if (doc == null) return Json(new { error = "File not found", code = "not_found" }, HttpStatusCode.NotFound);
+                    return Json(new { properties = ServerWriteback });
+                }
                 case "/api/numbering/next":
+                {
+                    var b = JObject.Parse(await req.Content.ReadAsStringAsync());
+                    NumberPrefixes.Add((string)b["prefix"] ?? "");
                     return Json(new { part_number = "MX-100-" + (nextNumber++).ToString("000") });
+                }
                 case "/api/folders":
                     return Json(Folders());
                 case "/api/documents":

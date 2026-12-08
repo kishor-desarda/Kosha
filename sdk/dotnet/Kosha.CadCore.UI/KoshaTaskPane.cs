@@ -193,7 +193,9 @@ namespace Kosha.CadCore.UI
             passBox.Text = "";
             SaveSettings();
             userLabel.Text = "Signed in as " + (user?.FullName ?? settings.Username);
-            ShowLogin(false);
+            loginPanel.Visible = false;
+            docPanel.Visible = true;
+            await RefreshAsync();
         }
 
         /// <summary>Call when the active document changes or is saved.</summary>

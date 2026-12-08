@@ -103,6 +103,17 @@ namespace Kosha.Client
         public Task<DocStatus> StatusAsync(string folder, string fileName, CancellationToken ct = default) =>
             GetAsync<DocStatus>("/api/addin/status?folder=" + Uri.EscapeDataString(folder) + "&filename=" + Uri.EscapeDataString(fileName), ct);
 
+        /// <summary>
+        /// The property values Kosha wants written into a checked-in file (part number, revision, project, who
+        /// checked and approved it), named as the server's property map says. Empty when there is nothing to write.
+        /// </summary>
+        public async Task<Dictionary<string, string>> WritebackAsync(int documentId, CancellationToken ct = default)
+        {
+            var r = await GetAsync<JObject>("/api/addin/writeback?document_id=" + documentId.ToString(CultureInfo.InvariantCulture), ct)
+                .ConfigureAwait(false);
+            return r?["properties"]?.ToObject<Dictionary<string, string>>() ?? new Dictionary<string, string>();
+        }
+
         public Task<DocStatus> CheckOutAsync(string folder, string fileName, CancellationToken ct = default) =>
             PostAsync<DocStatus>("/api/addin/checkout", new { folder, filename = fileName }, ct);
 
