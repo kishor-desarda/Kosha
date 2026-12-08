@@ -158,6 +158,55 @@ namespace Kosha.CadCore
         }
     }
 
+    /// <summary>Everything the Task Pane sends for "+ New from template".</summary>
+    public sealed class NewFromTemplateRequest
+    {
+        /// <summary>Kosha document id of the template; 0 starts from the CAD program's own default template.</summary>
+        public int TemplateDocId { get; set; }
+        /// <summary>Kosha folder the template lives in; the local copy is kept in the workspace's Templates folder.</summary>
+        public string TemplateFolder { get; set; } = "";
+        public string TemplateFileName { get; set; } = "";
+        /// <summary>Fingerprint of the template document, checked after the download.</summary>
+        public string TemplateSha { get; set; } = "";
+        public CadDocumentKind Kind { get; set; } = CadDocumentKind.Part;
+        /// <summary>Kosha folder the new file belongs to, e.g. "Projects/PRJ-26-001/MEC".</summary>
+        public string TargetKoshaFolder { get; set; } = "Kosha";
+        /// <summary>Blank asks the server for the next number in the prefix's series.</summary>
+        public string PartNumber { get; set; } = "";
+        public string Prefix { get; set; } = "";
+        public string Description { get; set; } = "";
+        public string ProjectCode { get; set; } = "";
+        /// <summary>Check the new file in at once, kept checked out so the engineer can start modelling.</summary>
+        public bool CheckInImmediately { get; set; } = true;
+    }
+
+    public sealed class NewFromTemplateOutcome
+    {
+        public string LocalPath { get; set; } = "";
+        public string PartNumber { get; set; } = "";
+        public string Folder { get; set; } = "";
+        public int DocId { get; set; }
+    }
+
+    /// <summary>What a library sync did, file by file, so the pane can explain every skipped one.</summary>
+    public sealed class LibrarySyncOutcome
+    {
+        public List<string> Downloaded { get; } = new List<string>();
+        public List<string> UpToDate { get; } = new List<string>();
+        public List<string> Skipped { get; } = new List<string>();
+        public List<string> Errors { get; } = new List<string>();
+        public bool Ok => Errors.Count == 0;
+
+        public string Summary()
+        {
+            string text = string.Format(CultureInfo.InvariantCulture, "Library sync: {0} downloaded, {1} up to date.",
+                Downloaded.Count, UpToDate.Count);
+            if (Skipped.Count > 0) text += Environment.NewLine + "Skipped: " + string.Join(", ", Skipped);
+            if (Errors.Count > 0) text += Environment.NewLine + "Errors: " + string.Join(", ", Errors);
+            return text;
+        }
+    }
+
     /// <summary>
     /// The shared CAD workflow. Call it from the CAD program's main (UI) thread: awaits resume on that
     /// thread, so every <see cref="ICadHost"/> call stays on it while network work runs in the background.
@@ -294,6 +343,100 @@ namespace Kosha.CadCore
             string pn = await api.NextPartNumberAsync(settings.PartNumberPrefix);
             if (doc != null && !string.IsNullOrEmpty(pn)) host.WriteProperty(doc, "PartNo", pn);
             return pn;
+        }
+
+        // ------------------------------------------------------- new from template
+        /// <summary>
+        /// Starts a new part, assembly or drawing from a Kosha template (or the CAD program's own default one),
+        /// numbers it, writes its properties, saves it where the chosen Kosha folder mirrors into the workspace and,
+        /// when asked, checks it in while keeping it checked out so the engineer can start modelling.
+        /// </summary>
+        public async Task<NewFromTemplateOutcome> CreateFromTemplateAsync(NewFromTemplateRequest req)
+        {
+            if (req == null) throw new ArgumentNullException(nameof(req));
+            var templateHost = host as ICadHostTemplates;
+            if (templateHost == null)
+                throw new KoshaException(host.ProgramName + " cannot start a document from a template.", 0, "unsupported");
+            var workspaceHost = host as ICadHostWorkspace;
+            if (workspaceHost == null)
+                throw new KoshaException(host.ProgramName + " cannot save a document into the Kosha workspace.", 0, "unsupported");
+            if (string.IsNullOrEmpty(settings.WorkspaceRoot))
+                throw new KoshaException("Set your Kosha workspace folder first, so the new file has somewhere to go.",
+                                         0, "workspace");
+
+            string folder = NormalizeKoshaFolder(req.TargetKoshaFolder);
+            string partNumber = (req.PartNumber ?? "").Trim();
+            string prefix = !string.IsNullOrWhiteSpace(req.Prefix) ? req.Prefix.Trim() : (settings.PartNumberPrefix ?? "").Trim();
+            if (partNumber.Length == 0 && prefix.Length > 0)
+                partNumber = (await api.NextPartNumberAsync(prefix) ?? "").Trim();
+
+            string localTemplate = null;
+            if (req.TemplateDocId > 0)
+            {
+                string templateName = Path.GetFileName(req.TemplateFileName ?? "");
+                if (string.IsNullOrEmpty(templateName))
+                    templateName = "template" + ExtensionFor(req.Kind).ToLowerInvariant();
+                string tplFolder = string.IsNullOrWhiteSpace(req.TemplateFolder) ? "Templates" : req.TemplateFolder;
+                localTemplate = settings.LocalPathFor(tplFolder, templateName);
+                if (string.IsNullOrEmpty(localTemplate))
+                    localTemplate = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                                                 "Kosha", "Templates", templateName);
+                byte[] bytes = await api.DownloadAsync(req.TemplateDocId, req.TemplateSha);   // verified before anything is touched
+                string templateDir = Path.GetDirectoryName(localTemplate);
+                if (!string.IsNullOrEmpty(templateDir)) Directory.CreateDirectory(templateDir);
+                LocalFiles.ReplaceKeepingOld(localTemplate, bytes, KeepFolder);
+            }
+
+            var document = templateHost.NewFromTemplate(localTemplate, req.Kind);
+            if (document == null)
+                throw new KoshaException(host.ProgramName + " could not start a new " +
+                                         req.Kind.ToString().ToLowerInvariant() + ".", 0, "new_failed");
+
+            if (partNumber.Length > 0)
+            {
+                host.WriteProperty(document, "Number", partNumber);
+                host.WriteProperty(document, "PartNo", partNumber);
+            }
+            if (!string.IsNullOrWhiteSpace(req.Description)) host.WriteProperty(document, "Description", req.Description.Trim());
+            if (!string.IsNullOrWhiteSpace(req.ProjectCode)) host.WriteProperty(document, "Project", req.ProjectCode.Trim());
+            if (!string.IsNullOrWhiteSpace(settings.Username)) host.WriteProperty(document, "DrawnBy", settings.Username.Trim());
+
+            string stem = partNumber;
+            if (stem.Length == 0 && !string.IsNullOrWhiteSpace(req.TemplateFileName))
+                stem = Path.GetFileNameWithoutExtension(req.TemplateFileName);
+            if (string.IsNullOrWhiteSpace(stem)) stem = req.Kind.ToString();
+            string fileName = SafeFileName(stem) + ExtensionFor(req.Kind);
+            string targetPath = settings.LocalPathFor(folder, fileName);
+            if (string.IsNullOrEmpty(targetPath))
+                throw new KoshaException("Kosha cannot work out where to save " + fileName +
+                                         ": the workspace folder is not set.", 0, "workspace");
+            string dir = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            if (!workspaceHost.SaveAs(document, targetPath))
+                throw new KoshaException(host.ProgramName + " could not save " + fileName + ".", 0, "save_failed");
+
+            var saved = new CadDocument(targetPath, fileName, req.Kind, document.Native);
+            int docId = 0;
+            if (req.CheckInImmediately)
+            {
+                var result = await CheckInOneAsync(saved, folder, "Created from template.", isActive: true, keep: true);
+                docId = result?.Id ?? 0;
+                if (host.HasUnsavedChanges(saved)) host.Save(saved);
+            }
+            return new NewFromTemplateOutcome
+            {
+                LocalPath = targetPath, PartNumber = partNumber, Folder = folder, DocId = docId,
+            };
+        }
+
+        static string ExtensionFor(CadDocumentKind kind) =>
+            kind == CadDocumentKind.Assembly ? ".SLDASM" : kind == CadDocumentKind.Drawing ? ".SLDDRW" : ".SLDPRT";
+
+        static string SafeFileName(string stem)
+        {
+            foreach (char c in Path.GetInvalidFileNameChars()) stem = stem.Replace(c, '-');
+            stem = stem.Trim().TrimEnd('.');
+            return stem.Length == 0 ? "New" : stem;
         }
 
         public async Task CheckOutAsync(DocumentState st)
@@ -894,6 +1037,63 @@ namespace Kosha.CadCore
             string dir = Path.GetDirectoryName(target);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             return Task.FromResult(workspaceHost.SaveAs(doc, target) ? target : null);
+        }
+
+        // ------------------------------------------------------------- library sync
+        /// <summary>
+        /// Mirrors a Kosha folder (the standard-parts library by default) into the workspace read-only: missing and
+        /// changed files are downloaded and verified, files already matching stay as they are, and every file is
+        /// locked read-only so a standard part cannot drift on one workstation. Old local copies are kept.
+        /// </summary>
+        public async Task<LibrarySyncOutcome> SyncLibraryFolderAsync(string koshaFolder = "Library", bool releasedOnly = false)
+        {
+            var outcome = new LibrarySyncOutcome();
+            string folder = string.IsNullOrWhiteSpace(koshaFolder) ? "Library" : koshaFolder.Trim();
+            var manifest = await api.GetFolderManifestAsync(folder, releasedOnly);
+            if (manifest == null || !manifest.Exists)
+            {
+                outcome.Errors.Add("The Kosha folder " + folder + " does not exist, so nothing was synced.");
+                return outcome;
+            }
+            foreach (var file in manifest.Files ?? new List<FolderManifestFile>())
+            {
+                if (file == null || string.IsNullOrWhiteSpace(file.FileName)) continue;
+                string localPath = settings.LocalPathFor(file.FolderPath, file.FileName);
+                if (string.IsNullOrEmpty(localPath))
+                {
+                    outcome.Skipped.Add(file.FileName + " (the workspace folder is not set)");
+                    continue;
+                }
+                try
+                {
+                    if (LocalFileDiffers(localPath, file.LatestSha))
+                    {
+                        byte[] bytes = await api.DownloadAsync(file.Id, file.LatestSha);   // verified before anything is touched
+                        string dir = Path.GetDirectoryName(localPath);
+                        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                        LocalFiles.ReplaceKeepingOld(localPath, bytes, KeepFolder);
+                        outcome.Downloaded.Add(file.FileName);
+                    }
+                    else
+                    {
+                        outcome.UpToDate.Add(file.FileName);
+                    }
+                    LocalFiles.SetReadOnly(localPath, true);
+                }
+                catch (KoshaException ex) { outcome.Errors.Add(file.FileName + ": " + ex.Message); }
+                catch (IOException ex) { outcome.Errors.Add(file.FileName + ": " + ex.Message); }
+                catch (UnauthorizedAccessException ex) { outcome.Errors.Add(file.FileName + ": " + ex.Message); }
+            }
+            return outcome;
+        }
+
+        static bool LocalFileDiffers(string path, string expectedSha)
+        {
+            if (!File.Exists(path)) return true;
+            if (string.IsNullOrEmpty(expectedSha)) return false;
+            try { return !string.Equals(KoshaApiClient.Sha256File(path), expectedSha, StringComparison.OrdinalIgnoreCase); }
+            catch (IOException) { return true; }
+            catch (UnauthorizedAccessException) { return true; }
         }
 
         /// <summary>

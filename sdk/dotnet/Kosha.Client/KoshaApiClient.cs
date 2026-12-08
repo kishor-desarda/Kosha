@@ -133,6 +133,17 @@ namespace Kosha.Client
         public async Task<string> NextPartNumberAsync(string prefix, CancellationToken ct = default) =>
             (string)(await PostAsync<JObject>("/api/numbering/next", new { prefix }, ct).ConfigureAwait(false))["part_number"];
 
+        /// <summary>The documents the Task Pane offers for "+ New from template".</summary>
+        public async Task<List<TemplateInfo>> ListTemplatesAsync(CancellationToken ct = default) =>
+            (await GetAsync<JObject>("/api/addin/templates", ct).ConfigureAwait(false))["templates"]
+                ?.ToObject<List<TemplateInfo>>() ?? new List<TemplateInfo>();
+
+        /// <summary>Every file under a Kosha folder and its subfolders, with the fingerprint to compare against.</summary>
+        public Task<FolderManifestResponse> GetFolderManifestAsync(string folder, bool releasedOnly = false,
+                                                                   CancellationToken ct = default) =>
+            GetAsync<FolderManifestResponse>("/api/addin/folder-manifest?folder=" + Uri.EscapeDataString(folder ?? "") +
+                                             (releasedOnly ? "&released_only=1" : ""), ct);
+
         public async Task<List<SimilarPart>> SimilarAsync(double x, double y, double z, double volume, double area, CancellationToken ct = default)
         {
             var ci = CultureInfo.InvariantCulture;

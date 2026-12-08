@@ -583,6 +583,51 @@ namespace Kosha.CadCore.UI
                     return new { path = savedPath, koshaFolder = folder };
                 }
 
+                case "createFromTemplate":
+                {
+                    var req = new NewFromTemplateRequest
+                    {
+                        TemplateDocId = p.Value<int?>("templateDocId") ?? 0,
+                        TemplateFolder = p.Value<string>("templateFolder") ?? "",
+                        TemplateFileName = p.Value<string>("templateFileName") ?? "",
+                        TemplateSha = p.Value<string>("templateSha") ?? "",
+                        Kind = KindFromFileName(p.Value<string>("templateFileName") ?? "", p.Value<string>("kind")),
+                        TargetKoshaFolder = p.Value<string>("targetKoshaFolder") ?? "Kosha",
+                        PartNumber = p.Value<string>("partNumber") ?? "",
+                        Prefix = p.Value<string>("prefix") ?? "",
+                        Description = p.Value<string>("description") ?? "",
+                        ProjectCode = p.Value<string>("projectCode") ?? "",
+                        CheckInImmediately = p.Value<bool?>("checkInImmediately") ?? true,
+                    };
+                    var res = await session.CreateFromTemplateAsync(req);
+                    return new
+                    {
+                        localPath = res.LocalPath,
+                        partNumber = res.PartNumber,
+                        folder = res.Folder,
+                        docId = res.DocId,
+                        summary = string.IsNullOrEmpty(res.PartNumber)
+                            ? "Created " + Path.GetFileName(res.LocalPath) + " in " + res.Folder + "."
+                            : "Created " + res.PartNumber + " in " + res.Folder + ".",
+                    };
+                }
+
+                case "syncLibrary":
+                {
+                    string folder = p.Value<string>("folder") ?? "Library";
+                    bool releasedOnly = p.Value<bool?>("releasedOnly") ?? false;
+                    var res = await session.SyncLibraryFolderAsync(folder, releasedOnly);
+                    return new
+                    {
+                        downloaded = res.Downloaded,
+                        upToDate = res.UpToDate,
+                        skipped = res.Skipped,
+                        errors = res.Errors,
+                        ok = res.Ok,
+                        summary = res.Summary(),
+                    };
+                }
+
                 case "openFromKosha":
                 {
                     int docId = p.Value<int>("documentId");
@@ -709,8 +754,9 @@ namespace Kosha.CadCore.UI
             if (string.Equals(kindHint, "drawing", StringComparison.OrdinalIgnoreCase)) return CadDocumentKind.Drawing;
             if (string.Equals(kindHint, "part", StringComparison.OrdinalIgnoreCase)) return CadDocumentKind.Part;
             string ext = Path.GetExtension(fileName ?? "").ToLowerInvariant();
-            if (ext == ".sldasm") return CadDocumentKind.Assembly;
-            if (ext == ".slddrw" || ext == ".dwg" || ext == ".dxf") return CadDocumentKind.Drawing;
+            if (ext == ".sldasm" || ext == ".asmdot") return CadDocumentKind.Assembly;
+            if (ext == ".slddrw" || ext == ".dwg" || ext == ".dxf" || ext == ".drwdot" || ext == ".dwt")
+                return CadDocumentKind.Drawing;
             return CadDocumentKind.Part;
         }
 

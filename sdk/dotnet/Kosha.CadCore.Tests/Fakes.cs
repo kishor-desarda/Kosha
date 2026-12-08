@@ -15,7 +15,7 @@ using Newtonsoft.Json.Linq;
 namespace Kosha.CadCore.Tests
 {
     /// <summary>A CAD program in memory: documents are real files in a temporary workspace.</summary>
-    public sealed class FakeCadHost : ICadHost, ICadHostWorkspace, ICadHostPdf
+    public sealed class FakeCadHost : ICadHost, ICadHostWorkspace, ICadHostPdf, ICadHostTemplates
     {
         public readonly Dictionary<string, Dictionary<string, string>> Props = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
         public readonly Dictionary<string, List<CadDocument>> References = new Dictionary<string, List<CadDocument>>(StringComparer.OrdinalIgnoreCase);
@@ -93,11 +93,29 @@ namespace Kosha.CadCore.Tests
             Log.Add("saveas " + Path.GetFileName(targetPath));
             string dir = Path.GetDirectoryName(targetPath);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.Copy(doc.Path, targetPath, true);
-            if (Props.TryGetValue(doc.Path, out var props)) Props[targetPath] = new Dictionary<string, string>(props);
-            if (References.TryGetValue(doc.Path, out var refs)) References[targetPath] = new List<CadDocument>(refs);
+            if (!string.IsNullOrEmpty(doc.Path) && File.Exists(doc.Path)) File.Copy(doc.Path, targetPath, true);
+            else File.WriteAllText(targetPath, "new document");
+            if (Props.TryGetValue(doc.Path, out var props))
+            {
+                Props[targetPath] = new Dictionary<string, string>(props);
+                if (string.IsNullOrEmpty(doc.Path)) Props.Remove(doc.Path);
+            }
+            if (References.TryGetValue(doc.Path, out var refs))
+            {
+                References[targetPath] = new List<CadDocument>(refs);
+                if (string.IsNullOrEmpty(doc.Path)) References.Remove(doc.Path);
+            }
             Unsaved.Remove(doc.Path);
             return true;
+        }
+
+        /// <summary>Starts a new, unsaved document like SolidWorks' New from template; properties are keyed under "".</summary>
+        public CadDocument NewFromTemplate(string templateLocalPath, CadDocumentKind kind)
+        {
+            Log.Add("newfromtemplate " + (string.IsNullOrEmpty(templateLocalPath)
+                ? kind.ToString().ToLowerInvariant() : Path.GetFileName(templateLocalPath)));
+            Props[""] = new Dictionary<string, string>();
+            return new CadDocument("", "New " + kind, kind, null);
         }
 
         public bool InsertComponent(string path)
@@ -123,6 +141,7 @@ namespace Kosha.CadCore.Tests
             public int? CheckedOutBy; public byte[] Content; public string State = "in_work"; public JObject Props; public JToken Structure;
             public byte[] DrawingPdf;
             public string Source;
+            public string PartNumber = "";
         }
 
         public readonly List<Doc> Docs = new List<Doc>();
@@ -167,6 +186,45 @@ namespace Kosha.CadCore.Tests
             return JObject.FromObject(new { folders = list.ToList() });
         }
 
+        /// <summary>Folder path without "Kosha/", e.g. "Library/Fasteners", like the manifest endpoint returns.</summary>
+        static string RelFolder(string folder)
+        {
+            string f = (folder ?? "").Replace('\\', '/').Trim('/');
+            if (string.Equals(f, "Kosha", StringComparison.OrdinalIgnoreCase)) return "";
+            if (f.StartsWith("Kosha/", StringComparison.OrdinalIgnoreCase)) return f.Substring(6);
+            return f;
+        }
+
+        static string ExtOf(string name)
+        {
+            int at = (name ?? "").LastIndexOf('.');
+            return at < 0 ? "" : name.Substring(at + 1).ToLowerInvariant();
+        }
+
+        static string KindOf(string name)
+        {
+            string ext = ExtOf(name);
+            if (ext == "sldasm" || ext == "asmdot") return "assembly";
+            if (ext == "slddrw" || ext == "drwdot" || ext == "dwt") return "drawing";
+            return "part";
+        }
+
+        static bool IsTemplate(Doc d)
+        {
+            string ext = ExtOf(d.FileName);
+            if (ext == "prtdot" || ext == "asmdot" || ext == "drwdot" || ext == "dwt") return true;
+            if (ext != "sldprt" && ext != "sldasm" && ext != "slddrw") return false;
+            return RelFolder(d.Folder).Split('/').Take(2)
+                .Any(part => string.Equals(part, "Templates", StringComparison.OrdinalIgnoreCase));
+        }
+
+        static bool Under(string folder, string wanted)
+        {
+            if (wanted.Length == 0) return true;
+            return string.Equals(folder, wanted, StringComparison.OrdinalIgnoreCase) ||
+                   folder.StartsWith(wanted + "/", StringComparison.OrdinalIgnoreCase);
+        }
+
         JObject Summary(Doc d) => JObject.FromObject(new
         {
             exists = true, id = d.Id, folder_id = FolderId(d.Folder), filename = d.FileName, revision = d.Revision, version = d.Version, state = d.State,
@@ -200,6 +258,36 @@ namespace Kosha.CadCore.Tests
             {
                 case "/api/auth/me":
                     return Json(new { user = new { id = UserId, username = "asha", full_name = "Asha Menon", role = "engineer" } });
+                case "/api/addin/templates":
+                {
+                    var templates = Docs.Where(IsTemplate).OrderBy(d => d.FileName, StringComparer.OrdinalIgnoreCase)
+                        .Select(d => new
+                        {
+                            id = d.Id, filename = d.FileName, ext = ExtOf(d.FileName), kind = KindOf(d.FileName),
+                            folder_path = RelFolder(d.Folder), latest_sha = Sha(d.Content),
+                            description = d.Props == null ? "" : (string)d.Props["description"] ?? "",
+                            revision = d.Revision,
+                        }).ToList();
+                    return Json(new { templates });
+                }
+                case "/api/addin/folder-manifest":
+                {
+                    string wanted = RelFolder(q["folder"] ?? "Library");
+                    bool exists = Docs.Any(d => Under(RelFolder(d.Folder), wanted)) ||
+                                  folderIds.Keys.Any(k => Under(RelFolder(k), wanted));
+                    bool releasedOnly = q["released_only"] == "1";
+                    var files = Docs.Where(d => Under(RelFolder(d.Folder), wanted))
+                        .Where(d => !releasedOnly || d.State == "released" || d.State == "spares_only")
+                        .OrderBy(d => RelFolder(d.Folder), StringComparer.OrdinalIgnoreCase)
+                        .ThenBy(d => d.FileName, StringComparer.OrdinalIgnoreCase)
+                        .Select(d => new
+                        {
+                            id = d.Id, filename = d.FileName, folder_path = RelFolder(d.Folder),
+                            latest_sha = Sha(d.Content), size = d.Content?.Length ?? 0, state = d.State,
+                            revision = d.Revision, version = d.Version, part_number = d.PartNumber,
+                        }).ToList();
+                    return Json(new { folder = wanted, exists, files });
+                }
                 case "/api/addin/status":
                     var d = Find(q["folder"], q["filename"]);
                     return d == null ? Json(new { exists = false }) : Json(Summary(d));

@@ -106,4 +106,18 @@ namespace Kosha.CadCore
         /// <summary>Exports a 2D drawing document to PDF bytes; returns null when unsupported or failed.</summary>
         byte[] ExportDrawingPdf(CadDocument doc);
     }
+
+    /// <summary>
+    /// Optional capability for CAD hosts that can start a new document from a template. A host without it
+    /// simply does not offer "+ New from template".
+    /// </summary>
+    public interface ICadHostTemplates
+    {
+        /// <summary>
+        /// Opens a new, unsaved document of the given kind from the template at
+        /// <paramref name="templateLocalPath"/>, or from the program's own default template when that path is empty.
+        /// Returns null when the program could not create the document.
+        /// </summary>
+        CadDocument NewFromTemplate(string templateLocalPath, CadDocumentKind kind);
+    }
 }

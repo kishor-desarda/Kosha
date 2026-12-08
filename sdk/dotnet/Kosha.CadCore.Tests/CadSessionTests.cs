@@ -572,6 +572,140 @@ namespace Kosha.CadCore.Tests
             Assert.That((string)drwAsm.Props["part_number"], Is.EqualTo("1002-000"));
             Assert.That(drwAsm.DrawingPdf, Is.Not.Null);
         }
+
+        [Test]
+        public async Task TemplateAndManifestLists_AreReadFromTheServer()
+        {
+            var bytes = System.Text.Encoding.UTF8.GetBytes("template content");
+            server.Docs.Add(new FakeKoshaServer.Doc
+            {
+                Id = 77, Folder = "Kosha/Templates", FileName = "PART.PRTDOT", Content = bytes,
+            });
+            var bolt = System.Text.Encoding.UTF8.GetBytes("bolt");
+            server.Docs.Add(new FakeKoshaServer.Doc
+            {
+                Id = 78, Folder = "Kosha/Library/Fasteners", FileName = "Bolt.sldprt", Content = bolt,
+                State = "released", PartNumber = "STD-BOLT-010",
+            });
+
+            using (var api = new KoshaApiClient(settings, server))
+            {
+                var templates = await api.ListTemplatesAsync();
+                var template = templates.Single(t => t.FileName == "PART.PRTDOT");
+                Assert.That(template.Kind, Is.EqualTo("part"));
+                Assert.That(template.FolderPath, Is.EqualTo("Templates"));
+                Assert.That(template.LatestSha, Is.EqualTo(KoshaApiClient.Sha256(bytes)));
+
+                var manifest = await api.GetFolderManifestAsync("Library");
+                Assert.That(manifest.Exists, Is.True);
+                var file = manifest.Files.Single();
+                Assert.That(file.FileName, Is.EqualTo("Bolt.sldprt"));
+                Assert.That(file.FolderPath, Is.EqualTo("Library/Fasteners"));
+                Assert.That(file.State, Is.EqualTo("released"));
+                Assert.That(file.PartNumber, Is.EqualTo("STD-BOLT-010"));
+                Assert.That(file.LatestSha, Is.EqualTo(KoshaApiClient.Sha256(bolt)));
+            }
+        }
+
+        [Test]
+        public async Task CreateFromTemplate_AutoNumbersCreatesSavesWritesPropsAndChecksIn()
+        {
+            var templateBytes = System.Text.Encoding.UTF8.GetBytes("solidworks part template");
+            server.Docs.Add(new FakeKoshaServer.Doc
+            {
+                Id = 77, Folder = "Kosha/Templates", FileName = "PART.PRTDOT", Content = templateBytes,
+            });
+
+            var outcome = await session.CreateFromTemplateAsync(new NewFromTemplateRequest
+            {
+                TemplateDocId = 77,
+                TemplateFileName = "PART.PRTDOT",
+                TemplateSha = KoshaApiClient.Sha256(templateBytes),
+                Kind = CadDocumentKind.Part,
+                TargetKoshaFolder = "Products/Mixers",
+                Prefix = "MX-100-",
+                Description = "Agitator shaft",
+                ProjectCode = "PRJ-26-001",
+                CheckInImmediately = true,
+            });
+
+            Assert.That(outcome.PartNumber, Is.EqualTo("MX-100-001"));
+            Assert.That(server.NumberPrefixes, Is.EqualTo(new[] { "MX-100-" }));
+            Assert.That(outcome.Folder, Is.EqualTo("Kosha/Products/Mixers"));
+            Assert.That(outcome.LocalPath, Is.EqualTo(Ws("Products", "Mixers", "MX-100-001.SLDPRT")));
+            Assert.That(File.Exists(outcome.LocalPath), Is.True);
+            Assert.That(File.ReadAllText(Ws("Templates", "PART.PRTDOT")), Is.EqualTo("solidworks part template"),
+                "the verified template is downloaded into the workspace");
+
+            Assert.That(host.Log, Does.Contain("newfromtemplate PART.PRTDOT"));
+            Assert.That(host.Log, Does.Contain("saveas MX-100-001.SLDPRT"));
+            Assert.That(host.Props[outcome.LocalPath]["Number"], Is.EqualTo("MX-100-001"));
+            Assert.That(host.Props[outcome.LocalPath]["PartNo"], Is.EqualTo("MX-100-001"));
+            Assert.That(host.Props[outcome.LocalPath]["Description"], Is.EqualTo("Agitator shaft"));
+            Assert.That(host.Props[outcome.LocalPath]["Project"], Is.EqualTo("PRJ-26-001"));
+            Assert.That(host.Props[outcome.LocalPath]["DrawnBy"], Is.EqualTo("asha"));
+
+            var saved = server.Find("Kosha/Products/Mixers", "MX-100-001.SLDPRT");
+            Assert.That(saved, Is.Not.Null);
+            Assert.That(outcome.DocId, Is.EqualTo(saved.Id));
+            Assert.That((string)saved.Props["part_number"], Is.EqualTo("MX-100-001"));
+            Assert.That((string)saved.Props["description"], Is.EqualTo("Agitator shaft"));
+            Assert.That((string)saved.Props["Project"], Is.EqualTo("PRJ-26-001"));
+            Assert.That(saved.CheckedOutBy, Is.EqualTo(server.UserId), "the engineer keeps working on the new file");
+            Assert.That(LocalFiles.IsReadOnly(outcome.LocalPath), Is.False);
+        }
+
+        [Test]
+        public async Task SyncLibraryFolder_DownloadsMissingAndUpdatedFilesReadOnly_AndSkipsUpToDate()
+        {
+            var bolt = System.Text.Encoding.UTF8.GetBytes("bolt v1");
+            var bearing = System.Text.Encoding.UTF8.GetBytes("bearing v2");
+            var washer = System.Text.Encoding.UTF8.GetBytes("washer v1");
+            server.Docs.Add(new FakeKoshaServer.Doc
+            {
+                Id = 1, Folder = "Kosha/Library/Fasteners", FileName = "Bolt.sldprt", Content = bolt, State = "released",
+            });
+            server.Docs.Add(new FakeKoshaServer.Doc
+            {
+                Id = 2, Folder = "Kosha/Library/Bearings", FileName = "Bearing.sldprt", Content = bearing, State = "released",
+            });
+            server.Docs.Add(new FakeKoshaServer.Doc
+            {
+                Id = 3, Folder = "Kosha/Library/Washers", FileName = "Washer.sldprt", Content = washer, State = "in_work",
+            });
+
+            string bearingLocal = Ws("Library", "Bearings", "Bearing.sldprt");
+            Directory.CreateDirectory(Path.GetDirectoryName(bearingLocal));
+            File.WriteAllText(bearingLocal, "my old bearing");
+            string washerLocal = Ws("Library", "Washers", "Washer.sldprt");
+            Directory.CreateDirectory(Path.GetDirectoryName(washerLocal));
+            File.WriteAllText(washerLocal, "washer v1");
+
+            var outcome = await session.SyncLibraryFolderAsync("Library");
+
+            Assert.That(outcome.Errors, Is.Empty);
+            Assert.That(outcome.Downloaded, Is.EquivalentTo(new[] { "Bolt.sldprt", "Bearing.sldprt" }));
+            Assert.That(outcome.UpToDate, Is.EqualTo(new[] { "Washer.sldprt" }));
+
+            string boltLocal = Ws("Library", "Fasteners", "Bolt.sldprt");
+            Assert.That(File.ReadAllText(boltLocal), Is.EqualTo("bolt v1"));
+            Assert.That(File.ReadAllText(bearingLocal), Is.EqualTo("bearing v2"));
+            Assert.That(File.ReadAllText(washerLocal), Is.EqualTo("washer v1"));
+            foreach (var path in new[] { boltLocal, bearingLocal, washerLocal })
+                Assert.That(LocalFiles.IsReadOnly(path), Is.True, path + " is read-only");
+            Assert.That(Directory.GetFiles(Path.Combine(root, "kept")).Any(f => File.ReadAllText(f) == "my old bearing"),
+                Is.True, "the old local copy is kept");
+
+            var released = await session.SyncLibraryFolderAsync("Library", releasedOnly: true);
+            Assert.That(released.Errors, Is.Empty);
+            Assert.That(released.Downloaded, Is.Empty);
+            Assert.That(released.UpToDate, Is.EquivalentTo(new[] { "Bolt.sldprt", "Bearing.sldprt" }));
+
+            var again = await session.SyncLibraryFolderAsync("Library");
+            Assert.That(again.Downloaded, Is.Empty);
+            Assert.That(again.UpToDate.Count, Is.EqualTo(3));
+            Assert.That(again.Summary(), Does.Contain("3 up to date"));
+        }
     }
 
     public class SettingsAndRulesTests

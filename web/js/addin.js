@@ -1097,9 +1097,17 @@ function renderBrowseTab() {
       icon('layers', 14), 'Projects'),
     h('button', { 'aria-pressed': String(A.browse.mode === 'folders'), onclick: () => pickMode('folders') },
       icon('kosha', 14), 'All folders'));
+  const syncButton = h('button', {
+    class: 'btn sm ghost',
+    disabled: !A.host,
+    title: A.host
+      ? 'Download standard parts from Kosha and lock them read-only on this workstation'
+      : 'Syncing the library needs the CAD Task Pane.',
+    onclick: event => syncLibrary(event.currentTarget),
+  }, icon('download', 14), 'Sync Library');
   const slot = h('div', { class: 'cad-browse-slot' });
   A.ui.browseSlot = slot;
-  wrap.appendChild(switcher);
+  wrap.appendChild(h('div', { class: 'cad-inline' }, switcher, h('span', { class: 'spacer' }), syncButton));
   wrap.appendChild(slot);
   renderBrowsePane();
 }
@@ -1177,6 +1185,18 @@ function renderFoldersPane(slot) {
   const newFolder = h('button', { class: 'btn sm ghost', onclick: () => createFolder(contents.folder.id),
     disabled: !can('engineer'), title: can('engineer') ? '' : 'Creating folders needs the engineer role.' },
   icon('folderPlus', 14), 'New folder');
+  const newCad = h('button', {
+    class: 'btn sm ghost',
+    disabled: !A.host,
+    title: A.host
+      ? 'Start a new part, assembly or drawing from a template in this folder'
+      : 'Creating CAD files needs the CAD Task Pane.',
+    onclick: () => {
+      A.create.open = !A.create.open;
+      renderBrowsePane();
+      if (A.create.open) ensureTemplates();
+    },
+  }, icon('plus', 14), 'New CAD');
   const filterQ = str(A.browse.filter).trim().toLowerCase();
   const filterInput = h('input', { class: 'input', type: 'search', value: A.browse.filter || '',
     placeholder: 'Filter this folder…', 'aria-label': 'Filter folders and files in this folder',
@@ -1187,7 +1207,8 @@ function renderFoldersPane(slot) {
         el.hidden = Boolean(needle) && !el.dataset.cadFilter.includes(needle);
       }
     } });
-  const parts = [crumbs, h('div', { class: 'cad-btns' }, up, newFolder), filterInput];
+  const parts = [crumbs, h('div', { class: 'cad-btns' }, up, newFolder, newCad), filterInput];
+  if (A.create.open) parts.push(createPanel(path));
   const saveBar = folderSaveBar(path);
   if (saveBar) parts.push(saveBar);
   if ((contents.folders || []).length) {
@@ -1215,6 +1236,145 @@ function renderFoldersPane(slot) {
       }))
       : h('div', { class: 'cad-note' }, 'This folder has no files yet.')));
   mount(slot, parts);
+}
+
+function createPanel(targetFolder) {
+  const create = A.create;
+  const templates = create.templates || [];
+  const selected = create.templateId ? `template:${create.templateId}` : create.kind;
+  const typeSelect = h('select', { class: 'input', 'aria-label': 'What to create', onchange: event => {
+    const value = event.target.value;
+    if (value.startsWith('template:')) {
+      create.templateId = value.slice('template:'.length);
+      const template = templates.find(item => String(item.id) === create.templateId);
+      create.kind = template ? String(template.kind || 'part').toLowerCase() : create.kind;
+    } else {
+      create.templateId = '';
+      create.kind = value;
+    }
+    renderBrowsePane();
+  } },
+  h('option', { value: 'part', selected: selected === 'part' }, 'Part (.SLDPRT)'),
+  h('option', { value: 'assembly', selected: selected === 'assembly' }, 'Assembly (.SLDASM)'),
+  h('option', { value: 'drawing', selected: selected === 'drawing' }, 'Drawing (.SLDDRW)'),
+  ...templates.map(template => h('option', { value: `template:${template.id}`,
+    selected: selected === `template:${template.id}` },
+  `Template: ${template.filename}${template.description ? ' — ' + template.description : ''}`)));
+
+  const partNumber = h('input', { class: 'input', value: create.partNumber,
+    placeholder: 'Leave blank for the next number', 'aria-label': 'Part number',
+    oninput: event => { create.partNumber = event.target.value; } });
+  const prefix = h('input', { class: 'input', value: create.prefix, placeholder: 'Prefix, e.g. MX-100-',
+    'aria-label': 'Part number prefix', oninput: event => { create.prefix = event.target.value; } });
+  const description = h('input', { class: 'input', value: create.description, placeholder: 'What is it?',
+    'aria-label': 'Description', oninput: event => { create.description = event.target.value; } });
+  const project = h('input', { class: 'input', value: create.projectCode,
+    placeholder: 'Project code (optional), e.g. PRJ-26-001', 'aria-label': 'Project code',
+    oninput: event => { create.projectCode = event.target.value; } });
+  const createButton = h('button', { class: 'btn primary sm',
+    disabled: !A.host || !targetFolder || create.running,
+    title: !A.host ? 'Creating CAD files needs the CAD Task Pane.'
+      : !targetFolder ? 'Open the Kosha folder the new file belongs to first.'
+        : create.running ? 'Creating the file…' : '',
+    onclick: event => createFromTemplate(event.currentTarget, targetFolder) },
+  icon('plus', 14), 'Create & Open in CAD');
+  return h('div', { class: 'cad-section' },
+    h('h3', null, icon('plus', 15), `New CAD file in ${targetFolder || 'this folder'}`),
+    create.templatesError ? banner('warn', `The Kosha templates could not be loaded: ${create.templatesError} ` +
+      'You can still create a blank part, assembly or drawing.') : null,
+    create.loading ? h('div', { class: 'cad-note' }, 'Loading the Kosha templates…') : null,
+    h('div', { class: 'cad-field-row' }, h('label', null, 'What to create'), typeSelect),
+    h('div', { class: 'cad-field-row' }, h('label', null, 'Part number'), partNumber),
+    h('div', { class: 'cad-field-row' }, h('label', null, 'Prefix for the next number'), prefix),
+    h('div', { class: 'cad-field-row' }, h('label', null, 'Description'), description),
+    h('div', { class: 'cad-field-row' }, h('label', null, 'Project'), project),
+    h('div', { class: 'cad-btns' }, createButton),
+    h('div', { class: 'cad-note' },
+      'Kosha gives the file its number and properties, saves it into this folder and checks it in, ' +
+      'kept checked out so you can start modelling.'));
+}
+
+async function ensureTemplates() {
+  if (!A || A.disposed || !A.host) return;
+  if (A.create.templates !== null || A.create.loading) return;
+  const session = A;
+  A.create.loading = true;
+  A.create.templatesError = '';
+  try {
+    const result = await get('/api/addin/templates');
+    if (!alive(session)) return;
+    A.create.templates = toList(result?.templates);
+  } catch (error) {
+    if (!alive(session)) return;
+    A.create.templates = [];
+    A.create.templatesError = errText(error);
+  } finally {
+    if (!alive(session)) return;
+    A.create.loading = false;
+    if (A.tab === 'browse') renderBrowsePane();
+  }
+}
+
+async function createFromTemplate(button, targetFolder) {
+  if (!A || !A.host) { toast('Creating CAD files needs the CAD Task Pane.', 'err'); return; }
+  if (!targetFolder) { toast('Open the Kosha folder the new file belongs to first.', 'err'); return; }
+  const create = A.create;
+  const session = A;
+  const template = create.templateId
+    ? (create.templates || []).find(item => String(item.id) === String(create.templateId)) : null;
+  if (button) button.disabled = true;
+  create.running = true;
+  try {
+    const result = await callHost('createFromTemplate', {
+      templateDocId: template ? template.id : 0,
+      templateFolder: template ? str(template.folder_path) : '',
+      templateFileName: template ? str(template.filename) : '',
+      templateSha: template ? str(template.latest_sha) : '',
+      kind: template ? str(template.kind || 'part').toLowerCase() : create.kind,
+      targetKoshaFolder: targetFolder,
+      partNumber: str(create.partNumber).trim(),
+      prefix: str(create.prefix).trim(),
+      description: str(create.description).trim(),
+      projectCode: str(create.projectCode).trim(),
+      checkInImmediately: true,
+    });
+    if (!alive(session)) return;
+    toast(summarize(result, 'New CAD file created and checked in.'), 'ok');
+    create.open = false;
+    create.partNumber = '';
+    create.description = '';
+    await Promise.allSettled([refreshActive({ noRender: true }), refreshCurrentFolder()]);
+    if (!alive(session)) return;
+    if (A.tab === 'active') renderActiveTab();
+    else if (A.tab === 'browse') renderBrowsePane();
+  } catch (error) {
+    if (alive(session)) toast(`Could not create the CAD file: ${errText(error)}`, 'err');
+  } finally {
+    create.running = false;
+    if (button && button.isConnected) button.disabled = false;
+  }
+}
+
+async function syncLibrary(button) {
+  if (!A || !A.host) { toast('Syncing the library needs the CAD Task Pane.', 'err'); return; }
+  const session = A;
+  if (button) button.disabled = true;
+  try {
+    const result = await callHost('syncLibrary', { folder: 'Library', releasedOnly: false });
+    if (!alive(session)) return;
+    const downloaded = toList(result?.downloaded).length;
+    const upToDate = toList(result?.upToDate ?? result?.up_to_date).length;
+    const skipped = toList(result?.skipped).length;
+    const errors = toList(result?.errors);
+    const parts = [`${downloaded} downloaded`, `${upToDate} up to date`];
+    if (skipped) parts.push(`${skipped} skipped`);
+    if (errors.length) parts.push(`${errors.length} with errors`);
+    toast(`Library sync: ${parts.join(', ')}.`, errors.length ? 'err' : 'ok');
+  } catch (error) {
+    toast(`Could not sync the library: ${errText(error)}`, 'err');
+  } finally {
+    if (button && button.isConnected) button.disabled = false;
+  }
 }
 
 function renderProjectsPane(slot) {
@@ -1758,6 +1918,10 @@ export async function renderAddin(container, _m, params, { setTitle } = {}) {
     props: [],
     checkout: { partNumber: '', description: '', comment: '', keepCheckedOut: false, withComponents: true },
     nextPrefix: '',
+    create: {
+      open: false, kind: 'part', templateId: '', prefix: '', partNumber: '', description: '', projectCode: '',
+      templates: null, templatesError: '', loading: false, running: false,
+    },
     assembly: {
       loaded: false, loading: false, error: '', nodes: [], comment: '', keepCheckedOut: false,
     },

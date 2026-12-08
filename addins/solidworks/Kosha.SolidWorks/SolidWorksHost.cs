@@ -10,7 +10,7 @@ using SolidWorks.Interop.swconst;
 namespace Kosha.SolidWorks
 {
     /// <summary>SolidWorks answers for the shared CAD core. Called on SolidWorks' main thread only.</summary>
-    public sealed class SolidWorksHost : ICadHost, ICadHostWorkspace, ICadHostPdf
+    public sealed class SolidWorksHost : ICadHost, ICadHostWorkspace, ICadHostPdf, ICadHostTemplates
     {
         readonly ISldWorks app;
 
@@ -270,6 +270,31 @@ namespace Kosha.SolidWorks
                      : kind == CadDocumentKind.Drawing ? (int)swDocumentTypes_e.swDocDRAWING : (int)swDocumentTypes_e.swDocPART;
             int errs = 0, warns = 0;
             return Wrap(app.OpenDoc6(path, type, (int)swOpenDocOptions_e.swOpenDocOptions_Silent, "", ref errs, ref warns));
+        }
+
+        /// <summary>
+        /// Starts a new document from a Kosha template file, or from SolidWorks' own default template for the kind
+        /// when no file is given (New &gt; Part / Assembly / Drawing). The document is unsaved until the session
+        /// saves it into the workspace.
+        /// </summary>
+        public CadDocument NewFromTemplate(string templateLocalPath, CadDocumentKind kind)
+        {
+            try
+            {
+                string template = templateLocalPath;
+                if (string.IsNullOrWhiteSpace(template) || !File.Exists(template))
+                {
+                    var preference = kind == CadDocumentKind.Assembly
+                        ? swUserPreferenceStringValue_e.swDefaultTemplateAssembly
+                        : kind == CadDocumentKind.Drawing
+                            ? swUserPreferenceStringValue_e.swDefaultTemplateDrawing
+                            : swUserPreferenceStringValue_e.swDefaultTemplatePart;
+                    template = app.GetUserPreferenceStringValue((int)preference);
+                }
+                if (string.IsNullOrWhiteSpace(template)) return null;
+                return Wrap(app.NewDocument(template, (int)swDwgPaperSizes_e.swDwgPapersUserDefined, 0, 0) as ModelDoc2);
+            }
+            catch (Exception) { return null; }
         }
 
         /// <summary>Inserts a part or assembly file into the active assembly, opening it silently first when needed.</summary>

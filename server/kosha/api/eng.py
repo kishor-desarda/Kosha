@@ -727,6 +727,89 @@ def _find_folder(path: str) -> int | None:
     return parent or None
 
 
+def _relative_folder_paths() -> dict[int, list[str]]:
+    """Every folder's path from the top folder ("Kosha" itself excluded), by folder id."""
+    rows = db.rows("SELECT id, parent_id, name FROM folders")
+    by_id = {r["id"]: r for r in rows}
+    root_ids = {r["id"] for r in rows if r["parent_id"] is None}
+    paths: dict[int, list[str]] = {}
+    for fid in by_id:
+        chain, seen = [], set()
+        current = fid
+        while current and current not in seen:
+            seen.add(current)
+            row = by_id.get(current)
+            if not row:
+                break
+            chain.append(row)
+            current = row["parent_id"]
+        chain.reverse()
+        if chain and chain[0]["id"] in root_ids:
+            chain = chain[1:]
+        paths[fid] = [row["name"] for row in chain]
+    return paths
+
+
+TEMPLATE_EXTS = {"prtdot": "part", "asmdot": "assembly", "drwdot": "drawing", "dwt": "drawing"}
+MODEL_AS_TEMPLATE_EXTS = {"sldprt": "part", "sldasm": "assembly", "slddrw": "drawing"}
+
+
+@api("GET", "/api/addin/templates", role="engineer")
+def addin_templates(req: Req):
+    """The documents the Task Pane offers for "+ New from template": SolidWorks template files anywhere,
+    and ordinary parts, assemblies and drawings kept in a folder named Templates at the top or one level down."""
+    paths = _relative_folder_paths()
+    out = []
+    for d in db.rows(
+            "SELECT d.id, d.filename, d.ext, d.folder_id, d.description, d.revision, "
+            "(SELECT v.blob_sha FROM versions v WHERE v.document_id = d.id AND v.version = d.latest_version) "
+            "AS latest_sha FROM documents d WHERE d.deleted = 0 ORDER BY d.filename"):
+        ext = (d["ext"] or "").lower()
+        folder_parts = paths.get(d["folder_id"], [])
+        in_templates_folder = any(p.lower() == "templates" for p in folder_parts[:2])
+        if ext in TEMPLATE_EXTS:
+            kind = TEMPLATE_EXTS[ext]
+        elif ext in MODEL_AS_TEMPLATE_EXTS and in_templates_folder:
+            kind = MODEL_AS_TEMPLATE_EXTS[ext]
+        else:
+            continue
+        out.append({"id": d["id"], "filename": d["filename"], "ext": ext, "kind": kind,
+                    "folder_path": "/".join(folder_parts), "latest_sha": d["latest_sha"] or "",
+                    "description": d["description"], "revision": d["revision"]})
+    return {"templates": out}
+
+
+@api("GET", "/api/addin/folder-manifest", role="engineer")
+def addin_folder_manifest(req: Req):
+    """Every file under a Kosha folder and its subfolders, with the fingerprint a workstation compares against.
+    The CAD add-in mirrors the folder read-only, so a changed standard part reaches every engineer."""
+    import re
+    raw = req.q("folder") or "Library"
+    wanted = [p for p in re.split(r"[\\/]+", raw) if p]
+    if wanted and wanted[0].lower() == "kosha":
+        wanted = wanted[1:]
+    paths = _relative_folder_paths()
+    key = [p.lower() for p in wanted]
+    target = next((fid for fid, parts in paths.items() if [p.lower() for p in parts] == key), None)
+    if target is None:
+        return {"folder": "/".join(wanted), "exists": False, "files": []}
+    ids = [fid for fid, parts in paths.items() if [p.lower() for p in parts[:len(key)]] == key]
+    sql = ("SELECT d.id, d.filename, d.folder_id, d.state, d.revision, d.latest_version, d.part_number, "
+           "(SELECT v.blob_sha FROM versions v WHERE v.document_id = d.id AND v.version = d.latest_version) "
+           "AS latest_sha, (SELECT v.size FROM versions v WHERE v.document_id = d.id AND v.version = "
+           "d.latest_version) AS size FROM documents d WHERE d.deleted = 0 AND d.folder_id IN (" +
+           ",".join("?" * len(ids)) + ")")
+    if as_bool(req.q("released_only")):
+        sql += " AND d.state IN ('released', 'spares_only')"
+    files = [{"id": d["id"], "filename": d["filename"],
+              "folder_path": "/".join(paths.get(d["folder_id"], [])), "latest_sha": d["latest_sha"] or "",
+              "size": d["size"] or 0, "state": d["state"], "revision": d["revision"],
+              "version": d["latest_version"], "part_number": d["part_number"]}
+             for d in db.rows(sql, ids)]
+    files.sort(key=lambda f: (f["folder_path"].lower(), f["filename"].lower()))
+    return {"folder": "/".join(paths[target]), "exists": True, "files": files}
+
+
 @api("POST", "/api/addin/checkout", role="engineer")
 def addin_checkout(req: Req):
     fid = _find_folder(req.b("folder") or "")
