@@ -45,6 +45,8 @@ def superseded_by(d: dict, revision: str) -> str | None:
 def _source_pdf(d: dict, v: dict) -> bytes | None:
     if d["ext"] == "pdf" and store.exists(v["blob_sha"]):
         return store.read_bytes(v["blob_sha"])
+    if v["viewer_kind"] == "pdf" and v["viewer_sha"] and store.exists(v["viewer_sha"]):
+        return store.read_bytes(v["viewer_sha"])
     if v["preview_kind"] == "pdf" and v["preview_sha"] and store.exists(v["preview_sha"]):
         return store.read_bytes(v["preview_sha"])
     return None
@@ -81,7 +83,7 @@ def make(doc_id: int, user: dict) -> list[dict]:
 
     src = _source_pdf(d, v)
     if src is None:
-        if d["ext"] == "pdf" or v["preview_kind"] == "pdf":
+        if d["ext"] == "pdf" or v["viewer_kind"] == "pdf" or v["preview_kind"] == "pdf":
             _save(d, v, "released_pdf", f"{stem} Rev {d['revision']}.pdf", None, user["id"],
                   "The PDF is not available on the server.")
     else:

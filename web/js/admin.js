@@ -234,7 +234,7 @@ async function signOutEverywhere(u) {
 }
 
 async function rules(body) {
-  const [s, cap] = await Promise.all([get('/api/settings'), get('/api/numbering/capacity')]);
+  const [s, cap, tpl] = await Promise.all([get('/api/settings'), get('/api/numbering/capacity'), get('/api/projects/folder-template')]);
   const full = cap.series.filter(c => c.percent >= 50).slice(0, 20);
   const rx = h('input', { class: 'input mono', id: 'st-rx', value: s.part_number_regex });
   const skip = h('input', { class: 'input mono', id: 'st-skip', value: s.revision_skip_letters });
@@ -245,6 +245,10 @@ async function rules(body) {
   const fourEyes = h('input', { class: 'input mono', id: 'st-4eyes', value: (s.four_eyes_categories || []).join(', '), placeholder: 'Every category' });
   const selfOk = h('input', { type: 'checkbox', checked: !!s.allow_self_approval_with_reason });
   const obsEco = h('input', { type: 'checkbox', checked: !!s.obsolete_needs_change_order });
+  const allowDraftMach = h('input', { type: 'checkbox', checked: !!s.allow_unreleased_machines });
+  const projFolders = h('textarea', { class: 'input mono', id: 'st-proj-folders', rows: 6, style: { minHeight: '140px' } }, (tpl.folders || []).join('\n'));
+  projFolders.value = (tpl.folders || []).join('\n');
+  const applyOpen = h('input', { type: 'checkbox', checked: false });
   const sample = h('input', { class: 'input', id: 'st-sample', value: 'MX-100-020 Main Shaft.SLDPRT' });
   const out = h('div', { class: 'small' });
   const test = () => {
@@ -268,6 +272,10 @@ async function rules(body) {
     h('div', { class: 'field' }, h('label', { for: 'st-4eyes' }, 'Four-eyes rule (someone else approves) for these categories'), fourEyes,
       h('span', { class: 'hint' }, 'Empty means every part. A small company can list only rotating and pressure parts, for example ROT, PRV.')),
     h('label', { class: 'check' }, selfOk, 'Allow approving one\'s own work with a written reason (kept in the audit log)'),
+    h('label', { class: 'check' }, allowDraftMach, 'Allow recording machines before their BOM is released (can be synced later with Sync BOM)'),
+    h('div', { class: 'field' }, h('label', { for: 'st-proj-folders' }, 'Standard project folder template'), projFolders,
+      h('span', { class: 'hint' }, 'One folder per line (use / for nested folders, e.g. ELEC/Schematics). Created inside Projects/<project> for every new project.'),
+      h('label', { class: 'check small', style: { marginTop: '6px' } }, applyOpen, 'Also add any missing template folders to all currently open projects')),
     h('div', { class: 'field' }, h('label', null, 'How full the number series are'),
       full.length ? h('table', { class: 'tbl' }, h('tbody', null, full.map(c => h('tr', null,
         h('td', { class: 'mono' }, c.series), h('td', null, `${c.used.toLocaleString()} of ${c.of.toLocaleString()} used`),
@@ -276,15 +284,44 @@ async function rules(body) {
     h('div', null, h('button', { class: 'btn primary', onclick: async () => {
       try {
         await put('/api/settings', { part_number_regex: rx.value, revision_skip_letters: skip.value, first_revision: first.value, require_eco_for_release: eco.checked,
-          revision_scheme: scheme.value, four_eyes_categories: fourEyes.value, allow_self_approval_with_reason: selfOk.checked, obsolete_needs_change_order: obsEco.checked });
+          revision_scheme: scheme.value, four_eyes_categories: fourEyes.value, allow_self_approval_with_reason: selfOk.checked, obsolete_needs_change_order: obsEco.checked,
+          allow_unreleased_machines: allowDraftMach.checked });
+        const folderList = projFolders.value.split('\n').map(x => x.trim()).filter(Boolean);
+        await put('/api/projects/folder-template', { folders: folderList, apply_to_open: applyOpen.checked });
         toast('Saved', 'ok');
       } catch (e) { fail(e); }
     } }, 'Save'))));
 }
 
 async function cad(body) {
-  const s = await get('/api/settings');
+  const [s, mapping] = await Promise.all([
+    get('/api/settings'),
+    get('/api/addin/property-map').catch(() => ({ standard_map: {}, make_buy_values: {}, writeback_map: {} })),
+  ]);
   const st = s.dwg_converter;
+  const pm = mapping && typeof mapping === 'object' ? mapping : {};
+  const asText = obj => Object.entries(obj || {}).map(([k, v]) => `${k} = ${v}`).join('\n');
+  const asMap = text => {
+    const out = {};
+    for (const line of text.split('\n')) {
+      const at = line.indexOf('=');
+      if (at < 0) continue;
+      const key = line.slice(0, at).trim();
+      if (key) out[key] = line.slice(at + 1).trim();
+    }
+    return out;
+  };
+  const stdMap = h('textarea', { class: 'input mono', id: 'cad-pm-standard', rows: 5, value: asText(pm.standard_map), spellcheck: 'false' });
+  const makeBuy = h('textarea', { class: 'input mono', id: 'cad-pm-make-buy', rows: 4, value: asText(pm.make_buy_values), spellcheck: 'false' });
+  const writeBack = h('textarea', { class: 'input mono', id: 'cad-pm-writeback', rows: 5, value: asText(pm.writeback_map), spellcheck: 'false' });
+  const saveMapping = async () => {
+    try {
+      await put('/api/addin/property-map', {
+        standard_map: asMap(stdMap.value), make_buy_values: asMap(makeBuy.value), writeback_map: asMap(writeBack.value),
+      });
+      toast('Saved', 'ok');
+    } catch (e) { fail(e); }
+  };
   mount(body, h('div', { class: 'col', style: { gap: '14px', maxWidth: '820px' } },
     h('h2', null, 'DWG previews (AutoCAD and GStarCAD)'),
     st.oda || st.libredwg ? h('div', { class: 'banner ok' }, icon('check'), h('div', null, `DWG conversion is available: ${st.oda || st.libredwg}`))
@@ -292,7 +329,16 @@ async function cad(body) {
     h('p', { class: 'muted' }, 'After installing a converter, regenerate previews for files that were added before.'),
     h('div', null, h('button', { class: 'btn', onclick: async () => { try { await post('/api/documents/reprocess-all'); toast('Regenerating previews in the background', 'ok'); } catch (e) { fail(e); } } }, icon('refresh', 16), 'Regenerate previews')),
     h('h2', null, 'SolidWorks'),
-    h('p', { class: 'muted', style: { margin: 0, lineHeight: 1.5 } }, 'Install Kosha add-in on each SolidWorks 2021 PC (see addins/solidworks/README.md). It checks files in with their custom properties, a 3D model for the viewer and the assembly structure for the BOM. Files added through the browser show the preview image SolidWorks embeds, when one is present.')));
+    h('p', { class: 'muted', style: { margin: 0, lineHeight: 1.5 } }, 'Install Kosha add-in on each SolidWorks 2021 PC (see addins/solidworks/README.md). It checks files in with their custom properties, a 3D model for the viewer and the assembly structure for the BOM. Files added through the browser show the preview image SolidWorks embeds, when one is present.'),
+    h('h2', null, 'CAD property mapping'),
+    h('p', { class: 'muted', style: { margin: 0, lineHeight: 1.5 } }, 'Maps CAD custom property names (SolidWorks, AutoCAD, GStarCAD) to Kosha standard fields on check-in. All other CAD properties are preserved automatically on the part.'),
+    h('div', { class: 'field' }, h('label', { for: 'cad-pm-standard' }, 'Standard field mapping'), stdMap,
+      h('span', { class: 'hint' }, 'One per line, as CAD property = Kosha field. For example number = part_number, parttype = make_buy, unitofmeasure = uom, project = project.')),
+    h('div', { class: 'field' }, h('label', { for: 'cad-pm-make-buy' }, 'Make / Buy values'), makeBuy,
+      h('span', { class: 'hint' }, 'One per line, as CAD value = make or buy. For example manufactured = make, purchased = buy.')),
+    h('div', { class: 'field' }, h('label', { for: 'cad-pm-writeback' }, 'Write-back to CAD'), writeBack,
+      h('span', { class: 'hint' }, 'One per line, as Kosha field = CAD property name. For example part_number = Number, revision = Revision, project = Project, approved_by = ApprovedBy.')),
+    h('div', null, h('button', { class: 'btn primary', onclick: saveMapping }, icon('check', 16), 'Save property mapping'))));
 }
 
 async function audit(body) {

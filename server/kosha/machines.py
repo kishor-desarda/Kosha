@@ -88,10 +88,16 @@ def create(user: dict, body: dict) -> dict:
             raise conflict(f"Variant {variant['number']} was withdrawn.", "variant_withdrawn")
         v = {"bom_id": variant["bom_id"], "revision": variant["revision"], "rows": variant["lines"]}
     else:
+        allow_unreleased = bool(body.get("allow_unreleased")) or bool(db.get_setting("allow_unreleased_machines"))
         v = bomviews.view(item["id"], "released")
-    if not v["bom_id"]:
-        raise conflict(f"{item['part_number']} has no released BOM. Release its BOM first, so the machine's as-built "
-                       "BOM is the one production built from.", "no_released_bom")
+        if not v["bom_id"] and allow_unreleased:
+            v = bomviews.view(item["id"], "in_work")
+        if not v["bom_id"] and allow_unreleased:
+            v = {"bom_id": None, "revision": item.get("revision") or "A", "rows": []}
+        if not v["bom_id"] and not allow_unreleased:
+            raise conflict(f"{item['part_number']} has no released BOM. Release its BOM first, or allow recording "
+                           "unreleased machines, so the as-built BOM matches what production builds.",
+                           "no_released_bom")
     built_on = _date(body.get("built_on"), "build date") or date.today().isoformat()
     commissioned = _date(body.get("commissioned_on"), "commissioning date")
     serial = str(body.get("serial") or "").strip().upper()
@@ -110,19 +116,27 @@ def create(user: dict, body: dict) -> dict:
                                                  f"{item['part_number']} {item['description']}"[:120])["part_number"]
         except NumberingError as e:
             raise bad(str(e)) from None
+    project = None
+    if body.get("project_id"):
+        from . import projects
+        project = projects.project_or_404(int(body["project_id"]))
+    customer = _clean_text(body, "customer", 120) or (project["customer"] if project else "")
+    order_ref = _clean_text(body, "order_ref", 60) or (project.get("sales_order") or "" if project else "")
     lines = [{k: r.get(k) for k in KEEP} for r in v["rows"]]
     now = db.now()
     with db.tx():
         bid = db.insert("machine_builds", {
             "serial": serial, "item_id": item["id"], "bom_id": v["bom_id"], "revision": v["revision"],
-            "customer": _clean_text(body, "customer", 120), "site": _clean_text(body, "site", 120),
-            "order_ref": _clean_text(body, "order_ref", 60), "built_on": built_on, "commissioned_on": commissioned,
+            "customer": customer, "site": _clean_text(body, "site", 120),
+            "order_ref": order_ref, "built_on": built_on, "commissioned_on": commissioned,
             "note": _clean_text(body, "note", 1000), "lines_json": json.dumps(lines), "created_by": user["id"],
             "variant_id": variant["id"] if variant else None,
+            "project_id": project["id"] if project else None,
             "created_at": now, "updated_at": now})
         db.audit(user["id"], "machine_build", "machine", bid,
                  f"{serial}: {item['part_number']} rev {v['revision']}, {len(lines)} BOM rows"
-                 + (f", variant {variant['number']}" if variant else ""))
+                 + (f", variant {variant['number']}" if variant else "")
+                 + (f", project {project['code']}" if project else ""))
     return summary(build_or_404(bid))
 
 
@@ -136,11 +150,40 @@ def update(user: dict, build_id: int, body: dict) -> dict:
             upd[k] = _clean_text(body, k, limit)
     if "commissioned_on" in body:
         upd["commissioned_on"] = _date(body["commissioned_on"], "commissioning date")
+    if "project_id" in body:
+        raw_pid = body["project_id"]
+        if raw_pid in (None, "", 0, "0"):
+            upd["project_id"] = None
+        else:
+            from . import projects
+            upd["project_id"] = projects.project_or_404(int(raw_pid))["id"]
     if not upd:
         return summary(b)
     with db.tx():
         db.update("machine_builds", build_id, {**upd, "updated_at": db.now()})
         db.audit(user["id"], "machine_update", "machine", build_id, f"{b['serial']}: {', '.join(upd)}")
+    return summary(build_or_404(build_id))
+
+
+def sync_bom(user: dict, build_id: int) -> dict:
+    """Refresh a machine's BOM snapshot from the latest released (or in-work) BOM of its item."""
+    from . import bomviews
+    b = build_or_404(build_id)
+    if b["deleted_at"]:
+        raise conflict("This machine was withdrawn from the installed base.", "withdrawn")
+    v = bomviews.view(b["item_id"], "released")
+    if not v["bom_id"]:
+        v = bomviews.view(b["item_id"], "in_work")
+    if not v["bom_id"]:
+        raise conflict(f"{b['part_number']} does not have a BOM yet.", "no_bom")
+    lines = [{k: r.get(k) for k in KEEP} for r in v["rows"]]
+    with db.tx():
+        db.update("machine_builds", build_id, {
+            "bom_id": v["bom_id"], "revision": v["revision"],
+            "lines_json": json.dumps(lines), "updated_at": db.now(),
+        })
+        db.audit(user["id"], "machine_sync_bom", "machine", build_id,
+                 f"{b['serial']}: synced BOM rev {v['revision']} ({len(lines)} rows)")
     return summary(build_or_404(build_id))
 
 
@@ -180,15 +223,22 @@ def as_built_rows(b: dict) -> list[dict]:
 def summary(b: dict) -> dict:
     from .lifecycle import user_names
     names = user_names()
+    proj = db.one("SELECT id, code, name FROM projects WHERE id = ?", (b["project_id"],)) if b.get("project_id") else None
+    bom_state = db.scalar("SELECT state FROM boms WHERE id = ?", (b["bom_id"],)) if b.get("bom_id") else None
     return {k: b[k] for k in ("id", "serial", "item_id", "part_number", "description", "bom_id", "revision", "customer",
                               "site", "order_ref", "built_on", "commissioned_on", "note", "created_at",
                               "deleted_at")} | {
         "created_by_name": names.get(b["created_by"]), "rows": len(b["lines"]), "variant_id": b.get("variant_id"),
         "variant": db.scalar("SELECT number FROM variants WHERE id = ?", (b["variant_id"],)) if b.get("variant_id") else None,
+        "bom_state": bom_state or "none",
+        "project_id": proj["id"] if proj else None,
+        "project_code": proj["code"] if proj else None,
+        "project_name": proj["name"] if proj else None,
         "deviations": [d["number"] for d in deviations_for(b)]}
 
 
-def listing(q: str = "", item_id: int | None = None, include_withdrawn: bool = False) -> list[dict]:
+def listing(q: str = "", item_id: int | None = None, include_withdrawn: bool = False,
+            project_id: int | None = None) -> list[dict]:
     from .access import scope
     where, params = [], []
     if not include_withdrawn:
@@ -196,6 +246,9 @@ def listing(q: str = "", item_id: int | None = None, include_withdrawn: bool = F
     if item_id:
         where.append("m.item_id = ?")
         params.append(item_id)
+    if project_id:
+        where.append("m.project_id = ?")
+        params.append(project_id)
     if q:
         where.append("(m.serial LIKE ? OR m.customer LIKE ? OR m.site LIKE ? OR m.order_ref LIKE ? OR "
                      "i.part_number LIKE ?)")

@@ -103,6 +103,17 @@ namespace Kosha.Client
         public Task<DocStatus> StatusAsync(string folder, string fileName, CancellationToken ct = default) =>
             GetAsync<DocStatus>("/api/addin/status?folder=" + Uri.EscapeDataString(folder) + "&filename=" + Uri.EscapeDataString(fileName), ct);
 
+        /// <summary>
+        /// The property values Kosha wants written into a checked-in file (part number, revision, project, who
+        /// checked and approved it), named as the server's property map says. Empty when there is nothing to write.
+        /// </summary>
+        public async Task<Dictionary<string, string>> WritebackAsync(int documentId, CancellationToken ct = default)
+        {
+            var r = await GetAsync<JObject>("/api/addin/writeback?document_id=" + documentId.ToString(CultureInfo.InvariantCulture), ct)
+                .ConfigureAwait(false);
+            return r?["properties"]?.ToObject<Dictionary<string, string>>() ?? new Dictionary<string, string>();
+        }
+
         public Task<DocStatus> CheckOutAsync(string folder, string fileName, CancellationToken ct = default) =>
             PostAsync<DocStatus>("/api/addin/checkout", new { folder, filename = fileName }, ct);
 
@@ -121,6 +132,17 @@ namespace Kosha.Client
 
         public async Task<string> NextPartNumberAsync(string prefix, CancellationToken ct = default) =>
             (string)(await PostAsync<JObject>("/api/numbering/next", new { prefix }, ct).ConfigureAwait(false))["part_number"];
+
+        /// <summary>The documents the Task Pane offers for "+ New from template".</summary>
+        public async Task<List<TemplateInfo>> ListTemplatesAsync(CancellationToken ct = default) =>
+            (await GetAsync<JObject>("/api/addin/templates", ct).ConfigureAwait(false))["templates"]
+                ?.ToObject<List<TemplateInfo>>() ?? new List<TemplateInfo>();
+
+        /// <summary>Every file under a Kosha folder and its subfolders, with the fingerprint to compare against.</summary>
+        public Task<FolderManifestResponse> GetFolderManifestAsync(string folder, bool releasedOnly = false,
+                                                                   CancellationToken ct = default) =>
+            GetAsync<FolderManifestResponse>("/api/addin/folder-manifest?folder=" + Uri.EscapeDataString(folder ?? "") +
+                                             (releasedOnly ? "&released_only=1" : ""), ct);
 
         public async Task<List<SimilarPart>> SimilarAsync(double x, double y, double z, double volume, double area, CancellationToken ct = default)
         {
@@ -172,6 +194,12 @@ namespace Kosha.Client
                 var mc = new ByteArrayContent(r.MeshStl);
                 mc.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
                 form.Add(mc, "mesh", "mesh.stl");
+            }
+            if (r.DrawingPdf != null && r.DrawingPdf.Length > 0)
+            {
+                var dc = new ByteArrayContent(r.DrawingPdf);
+                dc.Headers.ContentType = new MediaTypeHeaderValue("application/pdf");
+                form.Add(dc, "pdf", "drawing.pdf");
             }
             var req = new HttpRequestMessage(HttpMethod.Post, Url("/api/addin/checkin")) { Content = form };
             return JsonConvert.DeserializeObject<DocStatus>(await SendAsync(req, ct).ConfigureAwait(false));

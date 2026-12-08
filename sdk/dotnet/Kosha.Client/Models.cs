@@ -36,6 +36,7 @@ namespace Kosha.Client
         [JsonProperty("latest_sha")] public string LatestSha { get; set; }
         [JsonProperty("actions")] public Dictionary<string, ActionCheck> Actions { get; set; } = new Dictionary<string, ActionCheck>();
         [JsonProperty("bom")] public object Bom { get; set; }
+        [JsonProperty("writeback")] public Dictionary<string, string> Writeback { get; set; }
 
         public ActionCheck Action(string name) =>
             Actions != null && Actions.TryGetValue(name, out var a) && a != null ? a : new ActionCheck { Ok = false, Why = "" };
@@ -55,6 +56,43 @@ namespace Kosha.Client
         [JsonProperty("part_number")] public string PartNumber { get; set; }
         [JsonProperty("description")] public string Description { get; set; }
         [JsonProperty("score")] public double Score { get; set; }
+    }
+
+    /// <summary>A document the Task Pane can start a new CAD file from (GET /api/addin/templates).</summary>
+    public sealed class TemplateInfo
+    {
+        [JsonProperty("id")] public int Id { get; set; }
+        [JsonProperty("filename")] public string FileName { get; set; }
+        [JsonProperty("ext")] public string Ext { get; set; }
+        /// <summary>"part", "assembly" or "drawing".</summary>
+        [JsonProperty("kind")] public string Kind { get; set; }
+        [JsonProperty("folder_path")] public string FolderPath { get; set; }
+        [JsonProperty("latest_sha")] public string LatestSha { get; set; }
+        [JsonProperty("description")] public string Description { get; set; }
+        [JsonProperty("revision")] public string Revision { get; set; }
+    }
+
+    /// <summary>One file of a Kosha folder tree, as a workstation mirrors it read-only.</summary>
+    public sealed class FolderManifestFile
+    {
+        [JsonProperty("id")] public int Id { get; set; }
+        [JsonProperty("filename")] public string FileName { get; set; }
+        /// <summary>Path from the top folder, without "Kosha/", e.g. "Library/Fasteners".</summary>
+        [JsonProperty("folder_path")] public string FolderPath { get; set; }
+        [JsonProperty("latest_sha")] public string LatestSha { get; set; }
+        [JsonProperty("size")] public long Size { get; set; }
+        [JsonProperty("state")] public string State { get; set; }
+        [JsonProperty("revision")] public string Revision { get; set; }
+        [JsonProperty("version")] public int Version { get; set; }
+        [JsonProperty("part_number")] public string PartNumber { get; set; }
+    }
+
+    /// <summary>The answer of GET /api/addin/folder-manifest.</summary>
+    public sealed class FolderManifestResponse
+    {
+        [JsonProperty("folder")] public string Folder { get; set; }
+        [JsonProperty("exists")] public bool Exists { get; set; }
+        [JsonProperty("files")] public List<FolderManifestFile> Files { get; set; } = new List<FolderManifestFile>();
     }
 
     /// <summary>One line of an assembly's structure, as the server turns it into the engineering BOM.</summary>
@@ -79,6 +117,7 @@ namespace Kosha.Client
         public List<StructureLine> Structure { get; set; }
         public byte[] PreviewPng { get; set; }
         public byte[] MeshStl { get; set; }
+        public byte[] DrawingPdf { get; set; }
         public string Comment { get; set; } = "";
         public bool KeepCheckedOut { get; set; }
         public string Configuration { get; set; } = "";

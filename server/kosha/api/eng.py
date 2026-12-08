@@ -7,7 +7,8 @@ import logging
 
 from starlette.responses import Response
 
-from .. import access, addins, apisafety, boms, changes, db, erp, erp_inbound, itemmaster, lifecycle, similarity
+from .. import (access, addins, apisafety, boms, cad_props, changes, db, erp, erp_inbound, itemmaster, lifecycle,
+                projects, similarity)
 from ..cad import process as cadproc
 from ..web import ApiError, Req, api, as_bool, bad, conflict, not_found
 from ..packs import PackConfig
@@ -121,8 +122,27 @@ def update_item(req: Req):
             if k == "weight_kg":
                 v = float(v) if v not in (None, "") else None
             upd[k] = v
+    if "props" in body:
+        props = body["props"]
+        if not isinstance(props, dict):
+            raise bad("props must be an object of property names and values.")
+        if as_bool(body.get("replace_props")):
+            upd["props_json"] = json.dumps({str(k)[:80]: str(v)[:500] for k, v in props.items()
+                                            if str(k).strip() and v not in (None, "")})
+        else:
+            merged = json.loads(it["props_json"] or "{}")
+            for k, v in props.items():
+                key = str(k)[:80]
+                if not key.strip():
+                    continue
+                if v in (None, ""):
+                    merged.pop(key, None)
+                else:
+                    merged[key] = str(v)[:500]
+            upd["props_json"] = json.dumps(merged)
     upd.update(itemmaster.clean_fields(body, it))
     if not upd:
+        it["props"] = json.loads(it.pop("props_json") or "{}")
         return {"item": it}
     guarded = [k for k in itemmaster.GUARDED if k in upd and upd[k] != it.get(k)]
     if guarded and not req.has("approver"):
@@ -139,7 +159,9 @@ def update_item(req: Req):
         db.audit(req.uid, "item_update", "item", iid, ",".join(upd))
     addins.registry.emit("item.updated", {"item_id": iid, "part_number": it["part_number"],
                                           "fields": sorted(k for k in upd if k != "updated_at"), "user_id": req.uid})
-    return {"item": db.one("SELECT * FROM items WHERE id = ?", (iid,))}
+    out = db.one("SELECT * FROM items WHERE id = ?", (iid,))
+    out["props"] = json.loads(out.pop("props_json") or "{}")
+    return {"item": out}
 
 
 # ------------------------------------------------------------------- BOMs --
@@ -649,6 +671,27 @@ def cp_report(req: Req):
 
 # ------------------------------------------------------------ CAD add-in --
 
+@api("GET", "/api/addin/property-map")
+def addin_property_map(req: Req):
+    """Which CAD property fills which part field, and what the add-in writes back into the file."""
+    return cad_props.get_config()
+
+
+@api("PUT", "/api/addin/property-map", role="admin")
+def save_addin_property_map(req: Req):
+    return cad_props.save_config(req.uid, req.body if isinstance(req.body, dict) else {})
+
+
+@api("GET", "/api/addin/writeback")
+def addin_writeback(req: Req):
+    """The property values the CAD add-in should write into one of its files."""
+    try:
+        doc_id = int(req.q("document_id"))
+    except (TypeError, ValueError):
+        raise bad("document_id is required")
+    return {"properties": cad_props.writeback_for_document(doc_id)}
+
+
 @api("GET", "/api/addin/status")
 def addin_status(req: Req):
     folder = req.q("folder") or ""
@@ -684,6 +727,89 @@ def _find_folder(path: str) -> int | None:
     return parent or None
 
 
+def _relative_folder_paths() -> dict[int, list[str]]:
+    """Every folder's path from the top folder ("Kosha" itself excluded), by folder id."""
+    rows = db.rows("SELECT id, parent_id, name FROM folders")
+    by_id = {r["id"]: r for r in rows}
+    root_ids = {r["id"] for r in rows if r["parent_id"] is None}
+    paths: dict[int, list[str]] = {}
+    for fid in by_id:
+        chain, seen = [], set()
+        current = fid
+        while current and current not in seen:
+            seen.add(current)
+            row = by_id.get(current)
+            if not row:
+                break
+            chain.append(row)
+            current = row["parent_id"]
+        chain.reverse()
+        if chain and chain[0]["id"] in root_ids:
+            chain = chain[1:]
+        paths[fid] = [row["name"] for row in chain]
+    return paths
+
+
+TEMPLATE_EXTS = {"prtdot": "part", "asmdot": "assembly", "drwdot": "drawing", "dwt": "drawing"}
+MODEL_AS_TEMPLATE_EXTS = {"sldprt": "part", "sldasm": "assembly", "slddrw": "drawing"}
+
+
+@api("GET", "/api/addin/templates", role="engineer")
+def addin_templates(req: Req):
+    """The documents the Task Pane offers for "+ New from template": SolidWorks template files anywhere,
+    and ordinary parts, assemblies and drawings kept in a folder named Templates at the top or one level down."""
+    paths = _relative_folder_paths()
+    out = []
+    for d in db.rows(
+            "SELECT d.id, d.filename, d.ext, d.folder_id, d.description, d.revision, "
+            "(SELECT v.blob_sha FROM versions v WHERE v.document_id = d.id AND v.version = d.latest_version) "
+            "AS latest_sha FROM documents d WHERE d.deleted = 0 ORDER BY d.filename"):
+        ext = (d["ext"] or "").lower()
+        folder_parts = paths.get(d["folder_id"], [])
+        in_templates_folder = any(p.lower() == "templates" for p in folder_parts[:2])
+        if ext in TEMPLATE_EXTS:
+            kind = TEMPLATE_EXTS[ext]
+        elif ext in MODEL_AS_TEMPLATE_EXTS and in_templates_folder:
+            kind = MODEL_AS_TEMPLATE_EXTS[ext]
+        else:
+            continue
+        out.append({"id": d["id"], "filename": d["filename"], "ext": ext, "kind": kind,
+                    "folder_path": "/".join(folder_parts), "latest_sha": d["latest_sha"] or "",
+                    "description": d["description"], "revision": d["revision"]})
+    return {"templates": out}
+
+
+@api("GET", "/api/addin/folder-manifest", role="engineer")
+def addin_folder_manifest(req: Req):
+    """Every file under a Kosha folder and its subfolders, with the fingerprint a workstation compares against.
+    The CAD add-in mirrors the folder read-only, so a changed standard part reaches every engineer."""
+    import re
+    raw = req.q("folder") or "Library"
+    wanted = [p for p in re.split(r"[\\/]+", raw) if p]
+    if wanted and wanted[0].lower() == "kosha":
+        wanted = wanted[1:]
+    paths = _relative_folder_paths()
+    key = [p.lower() for p in wanted]
+    target = next((fid for fid, parts in paths.items() if [p.lower() for p in parts] == key), None)
+    if target is None:
+        return {"folder": "/".join(wanted), "exists": False, "files": []}
+    ids = [fid for fid, parts in paths.items() if [p.lower() for p in parts[:len(key)]] == key]
+    sql = ("SELECT d.id, d.filename, d.folder_id, d.state, d.revision, d.latest_version, d.part_number, "
+           "(SELECT v.blob_sha FROM versions v WHERE v.document_id = d.id AND v.version = d.latest_version) "
+           "AS latest_sha, (SELECT v.size FROM versions v WHERE v.document_id = d.id AND v.version = "
+           "d.latest_version) AS size FROM documents d WHERE d.deleted = 0 AND d.folder_id IN (" +
+           ",".join("?" * len(ids)) + ")")
+    if as_bool(req.q("released_only")):
+        sql += " AND d.state IN ('released', 'spares_only')"
+    files = [{"id": d["id"], "filename": d["filename"],
+              "folder_path": "/".join(paths.get(d["folder_id"], [])), "latest_sha": d["latest_sha"] or "",
+              "size": d["size"] or 0, "state": d["state"], "revision": d["revision"],
+              "version": d["latest_version"], "part_number": d["part_number"]}
+             for d in db.rows(sql, ids)]
+    files.sort(key=lambda f: (f["folder_path"].lower(), f["filename"].lower()))
+    return {"folder": "/".join(paths[target]), "exists": True, "files": files}
+
+
 @api("POST", "/api/addin/checkout", role="engineer")
 def addin_checkout(req: Req):
     fid = _find_folder(req.b("folder") or "")
@@ -702,25 +828,29 @@ def addin_checkin(req: Req):
         raise bad("No file")
     f = files[0]
     fid = lifecycle.ensure_folder_path(req.b("folder") or "", req.uid)
-    props = {}
-    if req.b("props"):
-        try:
-            raw = json.loads(req.b("props"))
-        except ValueError:
-            raise bad("props must be JSON")
-        keymap = {"partno": "part_number", "part number": "part_number", "part_number": "part_number",
-                  "number": "part_number", "description": "description", "material": "material",
-                  "weight": "weight_kg", "mass": "weight_kg", "finish": "finish", "vendor": "vendor"}
-        for k, v in raw.items():
-            key = keymap.get(str(k).strip().lower())
-            if key and v not in (None, ""):
-                props[key] = str(v).strip()
+    raw = req.b("props")
+    if raw:
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                raise bad("props must be JSON")
+        if not isinstance(raw, dict):
+            raise bad("props must be a JSON object of property names and values.")
+    else:
+        raw = {}
+    mapped = cad_props.map_cad_properties(raw)
+    props = dict(mapped["standard"])
+    if mapped["custom"]:
+        props["custom_props"] = mapped["custom"]
     preview = None
     if req.files.get("preview"):
         preview = ("png", req.files["preview"][0].file.read())
-    mesh = None
-    if req.files.get("mesh"):
-        mesh = ("stl", req.files["mesh"][0].file.read())
+    viewer = None
+    if req.files.get("pdf"):
+        viewer = ("pdf", req.files["pdf"][0].file.read())
+    elif req.files.get("mesh"):
+        viewer = ("stl", req.files["mesh"][0].file.read())
     structure = None
     if req.b("structure"):
         try:
@@ -728,19 +858,30 @@ def addin_checkin(req: Req):
         except ValueError:
             raise bad("structure must be JSON")
     extra_meta = {"source": (req.b("source") or "cad-addin")[:60]}
-    if req.b("props"):   # CAD custom properties of this version, for the measured change list
+    if raw:   # CAD custom properties of this version, for the measured change list
         extra_meta["properties"] = {str(k)[:80]: str(v)[:500] for k, v in list(raw.items())[:200]}
     if structure is not None:
         extra_meta["structure"] = structure
     if req.b("configuration"):
         extra_meta["configuration"] = req.b("configuration")
     d = lifecycle.checkin(req.user, fid, f.filename, f.file, req.b("comment") or "",
-                         as_bool(req.b("keep_checked_out")), props, preview, mesh, extra_meta)
+                         as_bool(req.b("keep_checked_out")), props, preview, viewer, extra_meta)
     out = lifecycle.doc_summary(d, lifecycle.user_names())
+    if mapped["project_code"]:      # the file names its project: keep the file and its part with that project
+        pid = db.scalar("SELECT p.id FROM projects p WHERE p.code_key = ?" + access.scope().projects(),
+                        (mapped["project_code"].upper(),))
+        if pid:
+            projects.link_document(req.user, pid, d["id"])
+            if d["item_id"]:
+                projects.link_item(req.user, pid, d["item_id"])
     if structure and d["doc_type"] == "assembly" and d["item_id"]:
         b = db.one("SELECT state FROM boms WHERE item_id = ? AND revision = ?", (d["item_id"], d["revision"]))
         if not b or b["state"] != "released":
-            out["bom"] = boms.generate_from_document(req.user, d["id"])
+            try:
+                out["bom"] = boms.generate_from_document(req.user, d["id"])
+            except Exception as e:
+                out["bom_warning"] = getattr(e, "message", str(e))
+    out["writeback"] = cad_props.writeback_for_document(d["id"])
     return out
 
 
