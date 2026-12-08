@@ -430,6 +430,7 @@ namespace Kosha.CadCore
                 if (v.Length > 0 && !props.ContainsKey(lower)) props[lower] = v;
             }
             var pdfHost = host as ICadHostPdf;
+            var neutralHost = host as ICadHostNeutrals;
             var request = new CheckinRequest
             {
                 Folder = folder,
@@ -439,6 +440,11 @@ namespace Kosha.CadCore
                 PreviewPng = isActive || doc.Kind == CadDocumentKind.Drawing ? host.ExportPreviewPng(doc) : null,
                 MeshStl = settings.ExportMesh && doc.Kind != CadDocumentKind.Drawing ? host.ExportMeshStl(doc) : null,
                 DrawingPdf = doc.Kind == CadDocumentKind.Drawing && pdfHost != null ? pdfHost.ExportDrawingPdf(doc) : null,
+                // a drawing has no model to export; the PDF above is its neutral file
+                StepBytes = settings.ExportStep && neutralHost != null && doc.Kind != CadDocumentKind.Drawing
+                    ? neutralHost.ExportStep(doc) : null,
+                DxfBytes = settings.ExportSheetMetalDxf && neutralHost != null && doc.Kind == CadDocumentKind.Part
+                    ? neutralHost.ExportSheetMetalDxf(doc) : null,
                 Comment = comment ?? "",
                 KeepCheckedOut = isActive && keep,
                 Configuration = host.ActiveConfiguration(doc) ?? "",

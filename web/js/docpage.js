@@ -198,10 +198,23 @@ async function outputsTab(c, d) {
         e.target.disabled = true;
         try { draw((await post(`/api/documents/${d.id}/outputs`)).outputs); toast('Outputs made again', 'ok'); } catch (ex) { fail(ex); e.target.disabled = false; }
       } }, icon('refresh', 14), `Make again for Rev ${d.revision}`) : null;
+    const cadKinds = { sldprt: ['step', 'dxf'], sldasm: ['step'], slddrw: ['pdf'] }[d.ext];
+    const cadOutput = { sldprt: 'released_step', sldasm: 'released_step', slddrw: 'released_pdf' }[d.ext];
+    const missingNeutral = !!cadKinds && d.state !== 'obsolete'
+      && !(d.ext === 'slddrw' && d.viewer_kind === 'pdf')
+      && !list.some(o => o.kind === cadOutput);
+    const queue = can('engineer') && S.user.kind !== 'vendor' && missingNeutral
+      ? h('button', { class: 'btn sm', title: 'Ask the unattended CAD computer to make the PDF, STEP or flat-pattern DXF this file is missing', onclick: async e => {
+        e.target.disabled = true;
+        try {
+          await post('/api/addin/jobs', { document_id: d.id, kinds: cadKinds });
+          toast('CAD export queued. The unattended CAD computer will make it.', 'ok');
+        } catch (ex) { fail(ex); e.target.disabled = false; }
+      } }, icon('refresh', 14), 'Queue CAD export') : null;
     mount(c,
       h('div', { class: 'row wrap', style: { marginBottom: '10px' } },
         h('p', { class: 'muted small', style: { margin: 0, flex: 1 } }, 'Made at every release: the PDF stamped "Released — Rev — date — approver", and a release sheet with the files and their fingerprints. Downloads carry "Uncontrolled when printed" and the date; older revisions carry a red Superseded band.'),
-        remake),
+        queue, remake),
       list.length ? h('table', { class: 'tbl' },
         h('thead', null, h('tr', null, ['Output', 'Revision', 'Version', 'Made', 'Size', ''].map(t => h('th', null, t)))),
         h('tbody', null, list.map(o => h('tr', null,

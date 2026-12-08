@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 using System.Collections.Generic;
+using System.Linq;
 using Newtonsoft.Json;
 
 namespace Kosha.Client
@@ -81,9 +82,36 @@ namespace Kosha.Client
         public byte[] PreviewPng { get; set; }
         public byte[] MeshStl { get; set; }
         public byte[] DrawingPdf { get; set; }
+        /// <summary>STEP model of a part or assembly, exported by the CAD program at check-in.</summary>
+        public byte[] StepBytes { get; set; }
+        /// <summary>Flat-pattern DXF of a sheet-metal part, exported by the CAD program at check-in.</summary>
+        public byte[] DxfBytes { get; set; }
         public string Comment { get; set; } = "";
         public bool KeepCheckedOut { get; set; }
         public string Configuration { get; set; } = "";
         public string Source { get; set; } = "cad-addin";
+    }
+
+    /// <summary>One job in Kosha's CAD export queue (POST/GET /api/addin/jobs).</summary>
+    public sealed class CadJobInfo
+    {
+        [JsonProperty("id")] public int Id { get; set; }
+        [JsonProperty("document_id")] public int DocumentId { get; set; }
+        [JsonProperty("version")] public int Version { get; set; }
+        [JsonProperty("revision")] public string Revision { get; set; } = "";
+        [JsonProperty("kinds")] public List<string> Kinds { get; set; } = new List<string>();
+        [JsonProperty("status")] public string Status { get; set; } = "";
+        [JsonProperty("worker_name")] public string WorkerName { get; set; } = "";
+        [JsonProperty("error")] public string Error { get; set; } = "";
+        /// <summary>Set when a worker claims the job: the file to open and the fingerprint to verify.</summary>
+        [JsonProperty("filename")] public string FileName { get; set; } = "";
+        [JsonProperty("ext")] public string Ext { get; set; } = "";
+        [JsonProperty("folder_path")] public string FolderPath { get; set; } = "";
+        [JsonProperty("latest_sha")] public string LatestSha { get; set; } = "";
+        [JsonProperty("created_at")] public string CreatedAt { get; set; } = "";
+        [JsonProperty("claimed_at")] public string ClaimedAt { get; set; } = "";
+        [JsonProperty("finished_at")] public string FinishedAt { get; set; } = "";
+
+        public bool Wants(string kind) => Kinds != null && Kinds.Contains(kind);
     }
 }

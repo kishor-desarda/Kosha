@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+from pathlib import PurePath
 
 from starlette.responses import Response
 
-from .. import (access, addins, apisafety, boms, cad_props, changes, db, erp, erp_inbound, itemmaster, lifecycle,
-                projects, similarity)
+from .. import (access, addins, apisafety, boms, cad_jobs, cad_props, changes, db, erp, erp_inbound, itemmaster,
+                lifecycle, projects, similarity)
 from ..cad import process as cadproc
 from ..web import ApiError, Req, api, as_bool, bad, conflict, not_found
 from ..packs import PackConfig
@@ -784,6 +785,21 @@ def addin_checkin(req: Req):
     d = lifecycle.checkin(req.user, fid, f.filename, f.file, req.b("comment") or "",
                          as_bool(req.b("keep_checked_out")), props, preview, viewer, extra_meta)
     out = lifecycle.doc_summary(d, lifecycle.user_names())
+    stem = PurePath(d["filename"]).stem
+    neutral_warnings = []
+    for kind in ("step", "dxf"):        # neutral formats the CAD add-in exported from the same model
+        part = req.files.get(kind) or []
+        if part:
+            try:
+                data = part[0].file.read()
+                if data:
+                    cad_jobs.save_deriv(d["id"], d["latest_version"], kind, f"{stem}.{kind}", data)
+            except Exception:
+                log.exception("Could not store the %s file of %s", kind.upper(), d["filename"])
+                neutral_warnings.append(f"The {kind.upper()} file could not be saved. The check-in itself is safe; "
+                                        "ask an engineer to queue a CAD export for this file.")
+    if neutral_warnings:
+        out["neutral_warning"] = " ".join(neutral_warnings)
     if mapped["project_code"]:      # the file names its project: keep the file and its part with that project
         pid = db.scalar("SELECT p.id FROM projects p WHERE p.code_key = ?" + access.scope().projects(),
                         (mapped["project_code"].upper(),))
@@ -800,6 +816,41 @@ def addin_checkin(req: Req):
                 out["bom_warning"] = getattr(e, "message", str(e))
     out["writeback"] = cad_props.writeback_for_document(d["id"])
     return out
+
+
+@api("POST", "/api/addin/jobs", role="engineer")
+def addin_enqueue_job(req: Req):
+    """Ask an unattended CAD computer to export neutral files of a file's latest version."""
+    body = req.body if isinstance(req.body, dict) else {}
+    try:
+        document_id = int(body.get("document_id"))
+    except (TypeError, ValueError):
+        raise bad("Choose the file whose PDF, STEP or DXF should be made.")
+    return cad_jobs.enqueue(document_id, body.get("kinds"), req.uid)
+
+
+@api("GET", "/api/addin/jobs", role="engineer")
+def addin_jobs(req: Req):
+    """The CAD job queue, oldest first; ``?status=queued`` shows only jobs still waiting."""
+    return {"jobs": cad_jobs.listing(req.q("status"))}
+
+
+@api("POST", "/api/addin/jobs/claim", role="engineer")
+def addin_claim_job(req: Req):
+    """A CAD computer takes the oldest queued job. ``job`` is null when there is nothing to do."""
+    return {"job": cad_jobs.claim(req.b("worker_name"))}
+
+
+@api("POST", "/api/addin/jobs/{id:int}/complete", role="engineer")
+def addin_complete_job(req: Req):
+    """The CAD computer uploads the exported pdf, step, dxf and preview files."""
+    return {"job": cad_jobs.complete(req.int_param("id"), req.user, req.files)}
+
+
+@api("POST", "/api/addin/jobs/{id:int}/fail", role="engineer")
+def addin_fail_job(req: Req):
+    """The CAD computer could not make the files: keep the reason for the person who asked."""
+    return {"job": cad_jobs.fail(req.int_param("id"), req.b("error"), req.user)}
 
 
 @api("GET", "/api/addin/similar")

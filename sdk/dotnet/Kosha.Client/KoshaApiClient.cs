@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
@@ -190,8 +191,67 @@ namespace Kosha.Client
                 dc.Headers.ContentType = new MediaTypeHeaderValue("application/pdf");
                 form.Add(dc, "pdf", "drawing.pdf");
             }
+            if (r.StepBytes != null && r.StepBytes.Length > 0)
+            {
+                var sc = new ByteArrayContent(r.StepBytes);
+                sc.Headers.ContentType = new MediaTypeHeaderValue("model/step");
+                form.Add(sc, "step", "model.step");
+            }
+            if (r.DxfBytes != null && r.DxfBytes.Length > 0)
+            {
+                var xc = new ByteArrayContent(r.DxfBytes);
+                xc.Headers.ContentType = new MediaTypeHeaderValue("image/vnd.dxf");
+                form.Add(xc, "dxf", "flat.dxf");
+            }
             var req = new HttpRequestMessage(HttpMethod.Post, Url("/api/addin/checkin")) { Content = form };
             return JsonConvert.DeserializeObject<DocStatus>(await SendAsync(req, ct).ConfigureAwait(false));
+        }
+
+        // ----------------------------------------------------------- CAD export jobs --
+
+        /// <summary>Asks an unattended CAD computer to export the file's latest version. Returns the new job.</summary>
+        public async Task<CadJobInfo> EnqueueCadJobAsync(int documentId, IEnumerable<string> kinds, CancellationToken ct = default)
+        {
+            var body = new { document_id = documentId, kinds = kinds == null ? new string[0] : kinds.ToArray() };
+            var r = await PostAsync<JObject>("/api/addin/jobs", body, ct).ConfigureAwait(false);
+            return (r["job"] ?? (JToken)r).ToObject<CadJobInfo>();
+        }
+
+        /// <summary>The oldest queued job, claimed for <paramref name="workerName"/>; null when there is none.</summary>
+        public async Task<CadJobInfo> ClaimCadJobAsync(string workerName, CancellationToken ct = default)
+        {
+            var r = await PostAsync<JObject>("/api/addin/jobs/claim", new { worker_name = workerName }, ct).ConfigureAwait(false);
+            var job = r["job"];
+            return job == null || job.Type == JTokenType.Null ? null : job.ToObject<CadJobInfo>();
+        }
+
+        /// <summary>Uploads the exported files of a claimed job. Empty byte arrays are not sent.</summary>
+        public async Task<CadJobInfo> CompleteCadJobAsync(int jobId, byte[] pdf, byte[] step, byte[] dxf, byte[] previewPng,
+                                                         CancellationToken ct = default)
+        {
+            var form = new MultipartFormDataContent();
+            AddFile(form, "pdf", "drawing.pdf", "application/pdf", pdf);
+            AddFile(form, "step", "model.step", "model/step", step);
+            AddFile(form, "dxf", "flat.dxf", "image/vnd.dxf", dxf);
+            AddFile(form, "preview", "preview.png", "image/png", previewPng);
+            var req = new HttpRequestMessage(HttpMethod.Post, Url("/api/addin/jobs/" + jobId + "/complete")) { Content = form };
+            var body = await SendAsync(req, ct).ConfigureAwait(false);
+            return JsonConvert.DeserializeObject<JObject>(body)?["job"]?.ToObject<CadJobInfo>();
+        }
+
+        /// <summary>Reports that the job could not be done, with a message the person who asked can act on.</summary>
+        public async Task<CadJobInfo> FailCadJobAsync(int jobId, string error, CancellationToken ct = default)
+        {
+            var r = await PostAsync<JObject>("/api/addin/jobs/" + jobId + "/fail", new { error = error ?? "" }, ct).ConfigureAwait(false);
+            return r["job"]?.ToObject<CadJobInfo>();
+        }
+
+        static void AddFile(MultipartFormDataContent form, string field, string fileName, string mediaType, byte[] data)
+        {
+            if (data == null || data.Length == 0) return;
+            var content = new ByteArrayContent(data);
+            content.Headers.ContentType = new MediaTypeHeaderValue(mediaType);
+            form.Add(content, field, fileName);
         }
 
         public static string Sha256(byte[] data)

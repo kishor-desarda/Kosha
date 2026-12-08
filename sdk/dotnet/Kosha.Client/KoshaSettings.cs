@@ -18,6 +18,10 @@ namespace Kosha.Client
         public string Username { get; set; } = "";
         public string PartNumberPrefix { get; set; } = "";
         public bool ExportMesh { get; set; } = true;
+        /// <summary>Send a STEP model at check-in when the CAD program can export one.</summary>
+        public bool ExportStep { get; set; } = true;
+        /// <summary>Send the flat-pattern DXF of a sheet-metal part at check-in when the CAD program can export one.</summary>
+        public bool ExportSheetMetalDxf { get; set; } = true;
         public string ProtectedToken { get; set; } = "";
 
         [JsonIgnore] public string Token { get; set; } = "";

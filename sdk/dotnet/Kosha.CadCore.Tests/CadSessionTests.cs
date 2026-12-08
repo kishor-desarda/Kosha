@@ -68,6 +68,83 @@ namespace Kosha.CadCore.Tests
         }
 
         [Test]
+        public async Task CheckIn_PartExportsStepAndSheetMetalDxf()
+        {
+            var part = host.Add(Ws("Products", "CN-1 Bracket.sldprt"), CadDocumentKind.Part);
+            await session.CheckInAsync(await session.DescribeAsync(part), "", "", "", false, false);
+            var savedPart = server.Find("Kosha/Products", "CN-1 Bracket.sldprt");
+            Assert.That(savedPart.StepBytes, Is.EqualTo(host.StepBytes));
+            Assert.That(savedPart.DxfBytes, Is.EqualTo(host.DxfBytes), "a sheet-metal part sends its flat pattern");
+
+            host.SheetMetal = false;
+            var plain = host.Add(Ws("Products", "CN-2 Plate.sldprt"), CadDocumentKind.Part);
+            await session.CheckInAsync(await session.DescribeAsync(plain), "", "", "", false, false);
+            var savedPlain = server.Find("Kosha/Products", "CN-2 Plate.sldprt");
+            Assert.That(savedPlain.StepBytes, Is.EqualTo(host.StepBytes));
+            Assert.That(savedPlain.DxfBytes, Is.Null, "a part that is not sheet metal has no flat pattern");
+            host.SheetMetal = true;
+
+            var asm = host.Add(Ws("Products", "CN-3 Frame.sldasm"), CadDocumentKind.Assembly);
+            await session.CheckInAsync(await session.DescribeAsync(asm), "", "", "", false, false);
+            var savedAsm = server.Find("Kosha/Products", "CN-3 Frame.sldasm");
+            Assert.That(savedAsm.StepBytes, Is.EqualTo(host.StepBytes));
+            Assert.That(savedAsm.DxfBytes, Is.Null, "an assembly has no flat pattern");
+
+            var drawing = host.Add(Ws("Products", "CN-4 Frame.slddrw"), CadDocumentKind.Drawing);
+            await session.CheckInAsync(await session.DescribeAsync(drawing), "", "", "", false, false);
+            var savedDrawing = server.Find("Kosha/Products", "CN-4 Frame.slddrw");
+            Assert.That(savedDrawing.StepBytes, Is.Null, "a drawing has no model to export");
+            Assert.That(savedDrawing.DxfBytes, Is.Null);
+        }
+
+        [Test]
+        public async Task CadJobWorker_ClaimsExportsAndCompletesJob()
+        {
+            var doc = host.Add(Ws("Products", "CN-10 Bracket.sldprt"), CadDocumentKind.Part);
+            await session.CheckInAsync(await session.DescribeAsync(doc), "", "", "", false, false);
+            var saved = server.Find("Kosha/Products", "CN-10 Bracket.sldprt");
+            server.Jobs.Add(new FakeKoshaServer.Job
+            {
+                Id = 1, DocumentId = saved.Id, Version = saved.Version,
+                Kinds = new List<string> { "step", "dxf", "preview" },
+            });
+
+            var worker = new CadJobWorker(host, new KoshaApiClient(settings, server));
+            Assert.That(await worker.RunOnceAsync("CAD-PC-01"), Is.True);
+            var job = server.Jobs.Single();
+            Assert.That(job.Status, Is.EqualTo("done"));
+            Assert.That(job.Worker, Is.EqualTo("CAD-PC-01"));
+            Assert.That(server.JobFiles[job.Id]["step"], Is.EqualTo(host.StepBytes));
+            Assert.That(server.JobFiles[job.Id]["dxf"], Is.EqualTo(host.DxfBytes));
+            Assert.That(server.JobFiles[job.Id].ContainsKey("preview"), Is.True);
+            Assert.That(host.Log, Does.Contain("open CN-10 Bracket.sldprt"));
+            Assert.That(host.Log, Does.Contain("close CN-10 Bracket.sldprt"));
+            Assert.That(await worker.RunOnceAsync("CAD-PC-01"), Is.False, "the queue is empty now");
+        }
+
+        [Test]
+        public async Task CadJobWorker_ReportsFailureWhenHostCannotOpen()
+        {
+            server.Docs.Add(new FakeKoshaServer.Doc
+            {
+                Id = 42, Folder = "Kosha/Products", FileName = "CN-20 Broken.sldprt",
+                Content = System.Text.Encoding.UTF8.GetBytes("not a CAD file"),
+            });
+            server.Jobs.Add(new FakeKoshaServer.Job
+            {
+                Id = 1, DocumentId = 42, Version = 1, Kinds = new List<string> { "step" },
+            });
+            host.CannotOpen = true;
+
+            var worker = new CadJobWorker(host, new KoshaApiClient(settings, server));
+            Assert.That(await worker.RunOnceAsync("CAD-PC-01"), Is.True);
+            var job = server.Jobs.Single();
+            Assert.That(job.Status, Is.EqualTo("failed"));
+            Assert.That(job.Error, Does.Contain("could not open"));
+            Assert.That(host.Log, Does.Contain("open CN-20 Broken.sldprt"));
+        }
+
+        [Test]
         public async Task CheckOut_Edit_CheckIn_RaisesVersion()
         {
             var doc = host.Add(Ws("Products", "MX-100-030 Housing.sldprt"), CadDocumentKind.Part);

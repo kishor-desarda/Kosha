@@ -170,6 +170,7 @@ def view(token: str, key: str | None) -> dict:
     _key_ok(r, key)
     sender = db.one("SELECT full_name FROM users WHERE id = ?", (r["created_by"],))
     company = (db.get_setting("company_name") or "").strip()
+    from . import outputs
     files = []
     for f in json.loads(r["files_json"]):
         d = db.one("SELECT id, filename, part_number, description, revision, state, ext, deleted FROM documents "
@@ -178,9 +179,15 @@ def view(token: str, key: str | None) -> dict:
                    (f["document_id"], f["version"]))
         if not d or not v or d["deleted"]:
             continue
-        outs = db.rows("SELECT id, filename, size FROM release_outputs WHERE document_id = ? AND revision = ? AND "
-                       "kind = 'released_pdf' AND status = 'ok' ORDER BY version DESC LIMIT 1",
-                       (d["id"], f["revision"]))
+        shipped = db.rows("SELECT id, filename, size, kind FROM release_outputs WHERE document_id = ? AND "
+                          "revision = ? AND kind IN ('released_pdf', 'released_step', 'released_dxf') AND "
+                          "status = 'ok' ORDER BY version DESC, id DESC", (d["id"], f["revision"]))
+        outs, kinds = [], set()
+        for o in shipped:       # one output of each kind, from the newest version that has it
+            if o["kind"] in kinds:
+                continue
+            kinds.add(o["kind"])
+            outs.append({**o, "label": outputs.KINDS.get(o["kind"], o["kind"])})
         files.append({"id": d["id"], "filename": d["filename"], "part_number": d["part_number"],
                       "description": d["description"], "revision": f["revision"], "size": v["size"],
                       "preview": bool(v["preview_kind"]), "outputs": outs,
@@ -206,11 +213,12 @@ def _file(r: dict, doc_id: int) -> tuple[dict, dict]:
 
 
 def output(token: str, key: str | None, output_id: int) -> tuple[bytes, str]:
-    """The PDF stamped at release of a shared file's revision, as the recipient downloads it."""
+    """A release output of a shared file's revision (stamped PDF, STEP or DXF), as the recipient downloads it."""
     from . import outputs
     r = _live(token)
     _key_ok(r, key)
-    o = db.one("SELECT * FROM release_outputs WHERE id = ? AND kind = 'released_pdf' AND status = 'ok'", (output_id,))
+    o = db.one("SELECT * FROM release_outputs WHERE id = ? AND kind IN ('released_pdf', 'released_step', "
+               "'released_dxf') AND status = 'ok'", (output_id,))
     f = next((f for f in json.loads(r["files_json"]) if o and f["document_id"] == o["document_id"]), None)
     if not o or not f or f["revision"] != o["revision"]:
         raise not_found("This file is not part of the link.")
@@ -219,15 +227,18 @@ def output(token: str, key: str | None, output_id: int) -> tuple[bytes, str]:
     if not store.exists(o["blob_sha"]):
         raise not_found("The stored file is missing on the server. Ask the sender.")
     data = store.read_bytes(o["blob_sha"])
-    data = watermark_line(data, f"Uncontrolled when printed — {date.today():%d-%b-%Y}", r["recipient"])
-    d = db.one("SELECT * FROM documents WHERE id = ?", (o["document_id"],))
-    newer = outputs.superseded_by(d, o["revision"]) if d else None
-    if newer:
-        from . import watermark
-        data = watermark.superseded_band(data, "Superseded — ask for the new drawing") or data
+    label = outputs.KINDS.get(o["kind"], o["kind"])
+    if o["filename"].lower().endswith(".pdf"):      # STEP and DXF leave as they were released
+        data = watermark_line(data, f"Uncontrolled when printed — {date.today():%d-%b-%Y}", r["recipient"])
+        d = db.one("SELECT * FROM documents WHERE id = ?", (o["document_id"],))
+        newer = outputs.superseded_by(d, o["revision"]) if d else None
+        if newer:
+            from . import watermark
+            data = watermark.superseded_band(data, "Superseded — ask for the new drawing") or data
+            label += " (superseded)"
     with db.tx():
         db.execute("UPDATE share_links SET download_count = download_count + 1 WHERE id = ?", (r["id"],))
-        db.audit(None, "share_download", "share", r["id"], f"{o['filename']} (stamped PDF)")
+        db.audit(None, "share_download", "share", r["id"], f"{o['filename']} ({label})")
     return data, o["filename"]
 
 

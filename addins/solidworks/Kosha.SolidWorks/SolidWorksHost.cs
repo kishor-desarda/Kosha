@@ -10,7 +10,7 @@ using SolidWorks.Interop.swconst;
 namespace Kosha.SolidWorks
 {
     /// <summary>SolidWorks answers for the shared CAD core. Called on SolidWorks' main thread only.</summary>
-    public sealed class SolidWorksHost : ICadHost, ICadHostWorkspace, ICadHostPdf
+    public sealed class SolidWorksHost : ICadHost, ICadHostWorkspace, ICadHostPdf, ICadHostNeutrals
     {
         readonly ISldWorks app;
 
@@ -218,6 +218,44 @@ namespace Kosha.SolidWorks
 
         public byte[] ExportDrawingPdf(CadDocument doc) =>
             doc != null && doc.Kind == CadDocumentKind.Drawing ? ExportCopy(doc, ".pdf") : null;
+
+        /// <summary>The STEP model of a part or assembly; a drawing has none.</summary>
+        public byte[] ExportStep(CadDocument doc) =>
+            doc != null && (doc.Kind == CadDocumentKind.Part || doc.Kind == CadDocumentKind.Assembly)
+                ? ExportCopy(doc, ".step") : null;
+
+        /// <summary>The flat-pattern DXF of a sheet-metal part; null for anything else.</summary>
+        public byte[] ExportSheetMetalDxf(CadDocument doc)
+        {
+            if (doc == null || doc.Kind != CadDocumentKind.Part || !(M(doc) is PartDoc part)) return null;
+            if (!HasSheetMetalFeature(M(doc))) return null;
+            string tmp = Path.Combine(Path.GetTempPath(), "Kosha_" + Guid.NewGuid().ToString("N") + ".dxf");
+            try
+            {
+                // 1 = flat-pattern geometry, 4 = bend lines
+                bool ok = part.ExportToDWG2(tmp, doc.Path, (int)swExportToDWG_e.swExportToDWG_ExportSheetMetal, true,
+                                            null, false, false, 1 | 4, null);
+                return ok && File.Exists(tmp) ? File.ReadAllBytes(tmp) : null;
+            }
+            catch (Exception) { return null; }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception) { }
+            }
+        }
+
+        static bool HasSheetMetalFeature(ModelDoc2 doc)
+        {
+            try
+            {
+                if (!(doc.FeatureManager?.GetFeatures(true) is object[] features)) return false;
+                foreach (var o in features)
+                    if (o is Feature f && string.Equals(f.GetTypeName2(), "SheetMetal", StringComparison.OrdinalIgnoreCase))
+                        return true;
+            }
+            catch (Exception) { }
+            return false;
+        }
 
         public byte[] ExportMeshStl(CadDocument doc)
         {

@@ -106,4 +106,18 @@ namespace Kosha.CadCore
         /// <summary>Exports a 2D drawing document to PDF bytes; returns null when unsupported or failed.</summary>
         byte[] ExportDrawingPdf(CadDocument doc);
     }
+
+    /// <summary>
+    /// Optional capability for CAD hosts that can export neutral formats: the STEP model of a part or assembly,
+    /// and the flat-pattern DXF of a sheet-metal part. A host that cannot export them simply does not implement
+    /// this interface, and nothing is sent.
+    /// </summary>
+    public interface ICadHostNeutrals
+    {
+        /// <summary>STEP bytes of a part or assembly; null when unsupported or failed.</summary>
+        byte[] ExportStep(CadDocument doc);
+
+        /// <summary>Flat-pattern DXF bytes of a sheet-metal part; null when the part is not sheet metal or on failure.</summary>
+        byte[] ExportSheetMetalDxf(CadDocument doc);
+    }
 }
