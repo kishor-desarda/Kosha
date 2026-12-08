@@ -233,8 +233,109 @@ async function signOutEverywhere(u) {
   } catch (e) { fail(e); }
 }
 
+const FLOW_FLAGS = [
+  ['allow_direct_release', 'May release from In work directly, without a review'],
+  ['engineer_can_release', 'An engineer may release'],
+  ['require_material', 'Requires a material'],
+  ['require_four_eyes', 'Requires four eyes (someone else approves)'],
+  ['require_part_number', 'Requires a part number'],
+  ['require_eco_after_release', 'A change order starts each new revision'],
+];
+
+// Admin › Rules: which checks apply to which files, by folder, document type or make/buy.
+function workflowProfilesCard(flow) {
+  const copy = p => ({ ...p, match_doc_types: [...p.match_doc_types], match_folders: [...p.match_folders], match_make_buy: [...p.match_make_buy] });
+  const profiles = (flow.profiles || []).map(copy);
+  const presets = new Map((flow.presets || []).map(p => [p.id, p]));
+  const editing = new Set();
+  const list = h('div', { class: 'col', style: { gap: '10px' } });
+  const words = v => (v || '').split(',').map(x => x.trim()).filter(Boolean);
+  const uniqueId = base => {
+    let id = base, n = 2;
+    while (profiles.some(p => p.id === id)) id = `${base}-${n++}`;
+    return id;
+  };
+  const field = (label, input, hint) => h('div', { class: 'field' }, h('label', null, label), input, hint ? h('span', { class: 'hint' }, hint) : null);
+  const profileCard = (p, i) => {
+    const open = editing.has(p.id);
+    const summary = [];
+    if (p.match_folders.length) summary.push(`Folders: ${p.match_folders.join(', ')}`);
+    if (p.match_doc_types.length) summary.push(`Document types: ${p.match_doc_types.join(', ')}`);
+    if (p.match_make_buy.length) summary.push(`Make or buy: ${p.match_make_buy.join(', ')}`);
+    const enabled = FLOW_FLAGS.filter(([k]) => p[k]).map(([, label]) => label);
+    const name = h('input', { class: 'input', value: p.name, oninput: e => { p.name = e.target.value; } });
+    const folders = h('input', { class: 'input mono', value: p.match_folders.join(', '), placeholder: 'Library, Standard Parts',
+      oninput: e => { p.match_folders = words(e.target.value); } });
+    const types = h('input', { class: 'input mono', value: p.match_doc_types.join(', '), placeholder: 'part, model, drawing',
+      oninput: e => { p.match_doc_types = words(e.target.value).map(x => x.toLowerCase()); } });
+    const buy = h('select', { class: 'input', style: { maxWidth: '190px' },
+      onchange: e => { p.match_make_buy = e.target.value ? [e.target.value] : []; } },
+      [['', 'Any make or buy'], ['make', 'Made in-house'], ['buy', 'Bought in']].map(([v, l]) =>
+        h('option', { value: v, selected: (p.match_make_buy[0] || '') === v }, l)));
+    return h('section', { class: 'panel' },
+      h('div', { class: 'panel-h' }, h('h3', null, p.name || p.id), h('span', { class: 'chip' }, p.id), h('span', { class: 'spacer' }),
+        h('button', { class: 'btn sm', onclick: () => { editing.has(p.id) ? editing.delete(p.id) : editing.add(p.id); draw(); } }, open ? 'Done' : 'Edit'),
+        h('button', { class: 'btn sm', onclick: () => { profiles.splice(i, 1); draw(); } }, 'Remove')),
+      open ? h('div', { class: 'panel-b col', style: { gap: '10px' } },
+        field('Name people will see', name),
+        h('div', { class: 'form-grid' },
+          field('Folders (comma separated)', folders, 'Matches the folder and everything below it; "Kosha/" is ignored.'),
+          field('Document types (comma separated)', types, 'For example part, assembly, drawing, pdf, document.'),
+          field('Make or buy', buy)),
+        h('div', { class: 'col', style: { gap: '2px' } }, h('span', { class: 'lbl' }, 'Rules for the matching files'),
+          FLOW_FLAGS.map(([k, label]) => {
+            const cb = h('input', { type: 'checkbox', checked: p[k], onchange: e => { p[k] = e.target.checked; } });
+            return h('label', { class: 'check small' }, cb, label);
+          })))
+        : h('div', { class: 'panel-b small' },
+          h('div', null, summary.join(' · ') || 'Matches every file.'),
+          enabled.length ? h('div', { class: 'muted' }, enabled.join(' · ')) : null));
+  };
+  const draw = () => {
+    mount(list, profiles.length ? profiles.map(profileCard)
+      : h('div', { class: 'empty' }, "No workflow profiles. Every file keeps Kosha's normal review and release rules."));
+  };
+  const addPreset = presetId => {
+    const preset = presets.get(presetId);
+    if (!preset) return;
+    const profile = copy(preset);
+    profile.id = uniqueId(profile.id);
+    profiles.push(profile);
+    editing.add(profile.id);
+    draw();
+  };
+  const addCustom = () => {
+    const id = uniqueId('custom');
+    profiles.push({ id, name: 'Custom workflow', match_doc_types: [], match_folders: [], match_make_buy: [],
+      allow_direct_release: false, engineer_can_release: false, require_material: true, require_four_eyes: true,
+      require_part_number: true, require_eco_after_release: false });
+    editing.add(id);
+    draw();
+  };
+  const save = async () => {
+    try {
+      const r = await put('/api/admin/workflows', { profiles });
+      profiles.length = 0;
+      profiles.push(...r.profiles.map(copy));
+      editing.clear();
+      draw();
+      toast(`Saved ${r.profiles.length} workflow profile${r.profiles.length === 1 ? '' : 's'}`, 'ok');
+    } catch (e) { fail(e); }
+  };
+  draw();
+  return h('div', { class: 'col', style: { gap: '10px' } },
+    h('p', { class: 'muted small', style: { margin: 0 } }, 'A workflow profile decides which checks a file goes through. Profiles are tried in order and the first match applies; a file that matches no profile keeps Kosha\'s normal rules.'),
+    list,
+    h('div', { class: 'row wrap' },
+      h('button', { class: 'btn', onclick: () => addPreset('fast_standard') }, icon('plus', 16), 'Standard / commercial fast-release'),
+      h('button', { class: 'btn', onclick: () => addPreset('project_docs') }, icon('plus', 16), 'Project & customer documents'),
+      h('button', { class: 'btn', onclick: addCustom }, icon('plus', 16), 'Custom profile'),
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'btn primary', onclick: save }, icon('check', 16), 'Save workflow profiles')));
+}
+
 async function rules(body) {
-  const [s, cap] = await Promise.all([get('/api/settings'), get('/api/numbering/capacity')]);
+  const [s, cap, flow] = await Promise.all([get('/api/settings'), get('/api/numbering/capacity'), get('/api/admin/workflows')]);
   const full = cap.series.filter(c => c.percent >= 50).slice(0, 20);
   const rx = h('input', { class: 'input mono', id: 'st-rx', value: s.part_number_regex });
   const skip = h('input', { class: 'input mono', id: 'st-skip', value: s.revision_skip_letters });
@@ -279,7 +380,9 @@ async function rules(body) {
           revision_scheme: scheme.value, four_eyes_categories: fourEyes.value, allow_self_approval_with_reason: selfOk.checked, obsolete_needs_change_order: obsEco.checked });
         toast('Saved', 'ok');
       } catch (e) { fail(e); }
-    } }, 'Save'))));
+    } }, 'Save')),
+    h('h2', null, 'Document workflow profiles'),
+    workflowProfilesCard(flow)));
 }
 
 async function cad(body) {
