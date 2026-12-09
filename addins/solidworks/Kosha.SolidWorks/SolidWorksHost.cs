@@ -107,10 +107,20 @@ namespace Kosha.SolidWorks
             try
             {
                 var mgr = M(doc).Extension.get_CustomPropertyManager("");
-                if (mgr == null) return;
-                // An empty value is allowed: it clears the property. Never let a COM failure reach SolidWorks.
-                mgr.Add3(name, (int)swCustomInfoType_e.swCustomInfoText, value ?? "",
-                         (int)swCustomPropertyAddOption_e.swCustomPropertyReplaceValue);
+                if (mgr != null)
+                    mgr.Add3(name, (int)swCustomInfoType_e.swCustomInfoText, value ?? "",
+                             (int)swCustomPropertyAddOption_e.swCustomPropertyReplaceValue);
+                string cfg = ActiveConfiguration(doc);
+                if (!string.IsNullOrEmpty(cfg))
+                {
+                    var cfgMgr = M(doc).Extension.get_CustomPropertyManager(cfg);
+                    if (cfgMgr?.GetNames() is object[] cfgNames &&
+                        cfgNames.Any(x => string.Equals(Convert.ToString(x), name, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        cfgMgr.Add3(name, (int)swCustomInfoType_e.swCustomInfoText, value ?? "",
+                                    (int)swCustomPropertyAddOption_e.swCustomPropertyReplaceValue);
+                    }
+                }
             }
             catch (Exception) { }
         }
@@ -221,6 +231,8 @@ namespace Kosha.SolidWorks
 
         public byte[] ExportMeshStl(CadDocument doc)
         {
+            app.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swSTLShowInfoOnSave, false);
+            app.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swSTLPreview, false);
             app.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swSTLBinaryFormat, true);
             app.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swSTLComponentsIntoOneFile, true);
             app.SetUserPreferenceIntegerValue((int)swUserPreferenceIntegerValue_e.swSTLQuality, (int)swSTLQuality_e.swSTLQuality_Coarse);
