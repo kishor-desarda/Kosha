@@ -51,6 +51,9 @@ namespace Kosha.SolidWorks
         /// <summary>Custom properties: configuration-specific values override file-level ones.</summary>
         public IDictionary<string, string> ReadProperties(CadDocument doc) => Properties(M(doc), ActiveConfiguration(doc));
 
+        static readonly HashSet<string> PartNumberAliases = new HashSet<string>(
+            PartNumbers.PartNumberKeys, StringComparer.OrdinalIgnoreCase);
+
         static Dictionary<string, string> Properties(ModelDoc2 doc, string config)
         {
             var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -61,13 +64,20 @@ namespace Kosha.SolidWorks
                 try { mgr = doc.Extension.get_CustomPropertyManager(cfg); }
                 catch (Exception) { continue; }
                 if (!(mgr?.GetNames() is object[] names)) continue;
+                var cfgProps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var n in names)
                 {
                     string name = Convert.ToString(n);
                     mgr.Get6(name, false, out string val, out string resolved, out bool _, out bool _);
                     string v = ResolveSwToken(doc, string.IsNullOrEmpty(resolved) ? val : resolved);
-                    if (!string.IsNullOrEmpty(v)) result[name] = v;
+                    if (!string.IsNullOrEmpty(v)) cfgProps[name] = v;
                 }
+                if (cfg.Length > 0 && cfgProps.Keys.Any(k => PartNumberAliases.Contains(k)))
+                {
+                    foreach (var alias in PartNumberAliases)
+                        if (!cfgProps.ContainsKey(alias)) result.Remove(alias);
+                }
+                foreach (var kv in cfgProps) result[kv.Key] = kv.Value;
             }
             return result;
         }
