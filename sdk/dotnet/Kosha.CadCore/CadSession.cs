@@ -919,18 +919,43 @@ namespace Kosha.CadCore
             try
             {
                 try { copy = host.Open(targetPath, source.Kind); } catch (Exception) { copy = null; }
-                if (copy == null) copy = new CadDocument(targetPath, fileName, source.Kind, null);
-                host.WriteProperty(copy, "Number", partNumber);
-                host.WriteProperty(copy, "PartNo", partNumber);
-                if (!string.IsNullOrWhiteSpace(description)) host.WriteProperty(copy, "Description", description);
-                if (!string.IsNullOrWhiteSpace(opts.ProjectCode)) host.WriteProperty(copy, "Project", opts.ProjectCode.Trim());
-                if (host.HasUnsavedChanges(copy) && !host.Save(copy))
+                DocStatus status;
+                if (copy != null)
                 {
-                    outcome.Errors.Add(fileName + " could not be saved after its properties were written.");
-                    return null;
-                }
-                var status = await CheckInOneAsync(copy, folder, opts.Comment ?? "", isActive: isRoot,
+                    host.WriteProperty(copy, "Number", partNumber);
+                    host.WriteProperty(copy, "PartNo", partNumber);
+                    if (!string.IsNullOrWhiteSpace(description)) host.WriteProperty(copy, "Description", description);
+                    if (!string.IsNullOrWhiteSpace(opts.ProjectCode)) host.WriteProperty(copy, "Project", opts.ProjectCode.Trim());
+                    if (host.HasUnsavedChanges(copy) && !host.Save(copy))
+                    {
+                        outcome.Errors.Add(fileName + " could not be saved after its properties were written.");
+                        return null;
+                    }
+                    status = await CheckInOneAsync(copy, folder, opts.Comment ?? "", isActive: isRoot,
                                                    keep: isRoot && opts.KeepCheckedOut);
+                }
+                else
+                {
+                    var props = new Dictionary<string, string>
+                    {
+                        ["Number"] = partNumber,
+                        ["PartNo"] = partNumber,
+                        ["part_number"] = partNumber,
+                    };
+                    if (!string.IsNullOrWhiteSpace(description)) props["description"] = description;
+                    if (!string.IsNullOrWhiteSpace(opts.ProjectCode)) props["Project"] = opts.ProjectCode.Trim();
+                    status = await api.CheckInAsync(new CheckinRequest
+                    {
+                        Folder = folder,
+                        FileName = fileName,
+                        File = File.ReadAllBytes(targetPath),
+                        Properties = props,
+                        Comment = opts.Comment ?? "",
+                        KeepCheckedOut = isRoot && opts.KeepCheckedOut,
+                        Source = host.ProgramName,
+                    });
+                    if (!(isRoot && opts.KeepCheckedOut)) LocalFiles.SetReadOnly(targetPath, true);
+                }
                 if (status == null)
                 {
                     outcome.Errors.Add(fileName + ": Kosha sent no answer.");

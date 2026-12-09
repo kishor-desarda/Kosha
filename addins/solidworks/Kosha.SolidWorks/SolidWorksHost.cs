@@ -228,7 +228,10 @@ namespace Kosha.SolidWorks
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 if (File.Exists(targetPath))
                     File.SetAttributes(targetPath, File.GetAttributes(targetPath) & ~FileAttributes.ReadOnly);
-                File.Copy(sourcePath, targetPath, overwrite: true);
+                // Use FileShare.ReadWrite so SolidWorks' open write-lock on sourcePath never blocks copying.
+                using (var src = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var dst = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                    src.CopyTo(dst);
                 File.SetAttributes(targetPath, File.GetAttributes(targetPath) & ~FileAttributes.ReadOnly);
                 if (childReferenceMap != null)
                 {
@@ -262,7 +265,10 @@ namespace Kosha.SolidWorks
                     openTitle = openDocument.GetTitle();
                     app.CloseDoc(openTitle);
                 }
+                bool wasReadOnly = (File.GetAttributes(parentPath) & FileAttributes.ReadOnly) != 0;
+                if (wasReadOnly) File.SetAttributes(parentPath, File.GetAttributes(parentPath) & ~FileAttributes.ReadOnly);
                 bool replaced = app.ReplaceReferencedDocument(parentPath, oldChildPath, newChildPath);
+                if (wasReadOnly) File.SetAttributes(parentPath, File.GetAttributes(parentPath) | FileAttributes.ReadOnly);
                 if (openDocument != null) Reopen(parentPath);
                 return replaced;
             }
