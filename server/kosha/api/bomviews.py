@@ -57,8 +57,10 @@ def put_rates(req: Req):
 @api("GET", "/api/machines")
 def list_machines(req: Req):
     item = req.q("item_id")
+    proj = req.q("project_id")
     return {"machines": machines.listing(req.q("q") or "", int(item) if item and item.isdigit() else None,
-                                         req.q("withdrawn") in ("1", "true"))}
+                                         req.q("withdrawn") in ("1", "true"),
+                                         int(proj) if proj and proj.isdigit() else None)}
 
 
 @api("POST", "/api/machines", role="engineer")
@@ -75,6 +77,11 @@ def get_machine(req: Req):
 @api("PATCH", "/api/machines/{id:int}", role="engineer")
 def edit_machine(req: Req):
     return {"machine": machines.update(req.user, req.int_param("id"), req.body if isinstance(req.body, dict) else {})}
+
+
+@api("POST", "/api/machines/{id:int}/sync-bom", role="engineer")
+def sync_machine_bom(req: Req):
+    return {"machine": machines.sync_bom(req.user, req.int_param("id"))}
 
 
 @api("POST", "/api/machines/{id:int}/withdraw", role="approver")

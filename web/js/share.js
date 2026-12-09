@@ -94,7 +94,7 @@ export async function renderShareOutside(root, token) {
           h('td', { class: 'mono' }, f.part_number || ''), h('td', null, f.revision), h('td', null, fmtSize(f.size)),
           h('td', { class: 'nowrap' }, f.preview ? h('a', { class: 'btn sm', href: `/api/share/${token}/files/${f.id}/preview${q()}`, target: '_blank', rel: 'noopener' }, 'View') : null,
             r.view_only ? null : h('a', { class: 'btn sm', href: `/api/share/${token}/files/${f.id}/download${q()}` }, 'Download'),
-            r.view_only ? null : (f.outputs || []).map(o => h('a', { class: 'btn sm', href: `/api/share/${token}/outputs/${o.id}${q()}`, title: 'The PDF stamped when this revision was released' }, 'Stamped PDF')))))))),
+            r.view_only ? null : (f.outputs || []).map(o => h('a', { class: 'btn sm', href: `/api/share/${token}/outputs/${o.id}${q()}`, title: 'A file made when this revision was released' }, o.label || o.kind)))))))),
       h('p', { class: 'muted small', style: { marginTop: '16px' } }, 'Files are watermarked with your name and the date. Opening and downloads are recorded.'));
   };
   await show();

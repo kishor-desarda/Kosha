@@ -10,7 +10,7 @@ using SolidWorks.Interop.swconst;
 namespace Kosha.SolidWorks
 {
     /// <summary>SolidWorks answers for the shared CAD core. Called on SolidWorks' main thread only.</summary>
-    public sealed class SolidWorksHost : ICadHost
+    public sealed class SolidWorksHost : ICadHost, ICadHostWorkspace, ICadHostPdf, ICadHostNeutrals
     {
         readonly ISldWorks app;
 
@@ -63,17 +63,56 @@ namespace Kosha.SolidWorks
                 {
                     string name = Convert.ToString(n);
                     mgr.Get6(name, false, out string val, out string resolved, out bool _, out bool _);
-                    string v = string.IsNullOrEmpty(resolved) ? val : resolved;
+                    string v = ResolveSwToken(doc, string.IsNullOrEmpty(resolved) ? val : resolved);
                     if (!string.IsNullOrEmpty(v)) result[name] = v;
                 }
             }
             return result;
         }
 
+        static string ResolveSwToken(ModelDoc2 doc, string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return "";
+            string trimmed = value.Trim();
+            string clean = trimmed.Trim('"');
+            if (clean.StartsWith("$PRP:", StringComparison.OrdinalIgnoreCase) ||
+                clean.StartsWith("$PRPSHEET:", StringComparison.OrdinalIgnoreCase))
+            {
+                int idx = clean.IndexOf(':');
+                clean = clean.Substring(idx + 1).Trim().Trim('"');
+            }
+            if (clean.Equals("SW-File Name", StringComparison.OrdinalIgnoreCase))
+            {
+                string path = doc?.GetPathName() ?? "";
+                return string.IsNullOrEmpty(path) ? (doc?.GetTitle() ?? "") : Path.GetFileNameWithoutExtension(path);
+            }
+            if (clean.Equals("SW-Author", StringComparison.OrdinalIgnoreCase))
+            {
+                try { return (doc?.SummaryInfo[(int)swSummInfoField_e.swSumInfoAuthor] ?? "").Trim(); }
+                catch (Exception) { return ""; }
+            }
+            if (clean.Equals("SW-Title", StringComparison.OrdinalIgnoreCase))
+            {
+                try { return (doc?.SummaryInfo[(int)swSummInfoField_e.swSumInfoTitle] ?? "").Trim(); }
+                catch (Exception) { return ""; }
+            }
+            if (clean.StartsWith("SW-", StringComparison.OrdinalIgnoreCase) && trimmed.StartsWith("\"") && trimmed.EndsWith("\""))
+                return "";
+            return trimmed;
+        }
+
         public void WriteProperty(CadDocument doc, string name, string value)
         {
-            var mgr = M(doc).Extension.get_CustomPropertyManager("");
-            mgr.Add3(name, (int)swCustomInfoType_e.swCustomInfoText, value, (int)swCustomPropertyAddOption_e.swCustomPropertyReplaceValue);
+            if (doc == null || string.IsNullOrEmpty(name)) return;
+            try
+            {
+                var mgr = M(doc).Extension.get_CustomPropertyManager("");
+                if (mgr == null) return;
+                // An empty value is allowed: it clears the property. Never let a COM failure reach SolidWorks.
+                mgr.Add3(name, (int)swCustomInfoType_e.swCustomInfoText, value ?? "",
+                         (int)swCustomPropertyAddOption_e.swCustomPropertyReplaceValue);
+            }
+            catch (Exception) { }
         }
 
         public string ReadMaterial(CadDocument doc) => Material(M(doc), ActiveConfiguration(doc));
@@ -160,10 +199,89 @@ namespace Kosha.SolidWorks
             return M(doc).Save3((int)swSaveAsOptions_e.swSaveAsOptions_Silent, ref e, ref w);
         }
 
+        /// <summary>Saves the open document under another path (Save As, not a copy: the document stays open there).</summary>
+        public bool SaveAs(CadDocument doc, string targetPath)
+        {
+            if (doc == null || string.IsNullOrEmpty(targetPath)) return false;
+            try
+            {
+                string dir = Path.GetDirectoryName(targetPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                int errors = 0, warnings = 0;
+                return M(doc).Extension.SaveAs(targetPath, (int)swSaveAsVersion_e.swSaveAsCurrentVersion,
+                    (int)swSaveAsOptions_e.swSaveAsOptions_Silent, null, ref errors, ref warnings);
+            }
+            catch (Exception) { return false; }
+        }
+
         public byte[] ExportPreviewPng(CadDocument doc) => ExportCopy(doc, ".png");
+
+        public byte[] ExportDrawingPdf(CadDocument doc) =>
+            doc != null && doc.Kind == CadDocumentKind.Drawing ? ExportCopy(doc, ".pdf") : null;
+
+        /// <summary>The STEP model of a part or assembly; returns null for drawings or empty models (avoids modal Export dialog).</summary>
+        public byte[] ExportStep(CadDocument doc) =>
+            doc != null && (doc.Kind == CadDocumentKind.Part || doc.Kind == CadDocumentKind.Assembly) && HasGeometry(doc)
+                ? ExportCopy(doc, ".step") : null;
+
+        static bool HasGeometry(CadDocument doc)
+        {
+            try
+            {
+                var m = M(doc);
+                if (m is PartDoc part)
+                {
+                    var bodies = part.GetBodies2((int)swBodyType_e.swAllBodies, true) as object[];
+                    return bodies != null && bodies.Length > 0;
+                }
+                if (m is AssemblyDoc asm)
+                {
+                    var comps = asm.GetComponents(true) as object[];
+                    return comps != null && comps.Length > 0;
+                }
+            }
+            catch (Exception) { }
+            return false;
+        }
+
+        /// <summary>The flat-pattern DXF of a sheet-metal part; null for anything else.</summary>
+        public byte[] ExportSheetMetalDxf(CadDocument doc)
+        {
+            if (doc == null || doc.Kind != CadDocumentKind.Part || !(M(doc) is PartDoc part)) return null;
+            if (!HasSheetMetalFeature(M(doc))) return null;
+            string tmp = Path.Combine(Path.GetTempPath(), "Kosha_" + Guid.NewGuid().ToString("N") + ".dxf");
+            try
+            {
+                // 1 = flat-pattern geometry, 4 = bend lines
+                bool ok = part.ExportToDWG2(tmp, doc.Path, (int)swExportToDWG_e.swExportToDWG_ExportSheetMetal, true,
+                                            null, false, false, 1 | 4, null);
+                return ok && File.Exists(tmp) ? File.ReadAllBytes(tmp) : null;
+            }
+            catch (Exception) { return null; }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception) { }
+            }
+        }
+
+        static bool HasSheetMetalFeature(ModelDoc2 doc)
+        {
+            try
+            {
+                if (!(doc.FeatureManager?.GetFeatures(true) is object[] features)) return false;
+                foreach (var o in features)
+                    if (o is Feature f && string.Equals(f.GetTypeName2(), "SheetMetal", StringComparison.OrdinalIgnoreCase))
+                        return true;
+            }
+            catch (Exception) { }
+            return false;
+        }
 
         public byte[] ExportMeshStl(CadDocument doc)
         {
+            if (doc == null || !HasGeometry(doc)) return null;
+            app.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swSTLShowInfoOnSave, false);
+            app.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swSTLPreview, false);
             app.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swSTLBinaryFormat, true);
             app.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swSTLComponentsIntoOneFile, true);
             app.SetUserPreferenceIntegerValue((int)swUserPreferenceIntegerValue_e.swSTLQuality, (int)swSTLQuality_e.swSTLQuality_Coarse);
@@ -213,6 +331,34 @@ namespace Kosha.SolidWorks
                      : kind == CadDocumentKind.Drawing ? (int)swDocumentTypes_e.swDocDRAWING : (int)swDocumentTypes_e.swDocPART;
             int errs = 0, warns = 0;
             return Wrap(app.OpenDoc6(path, type, (int)swOpenDocOptions_e.swOpenDocOptions_Silent, "", ref errs, ref warns));
+        }
+
+        /// <summary>Inserts a part or assembly file into the active assembly, opening it silently first when needed.</summary>
+        public bool InsertComponent(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+            try
+            {
+                if (!(app.ActiveDoc is ModelDoc2 active) || !(active is AssemblyDoc asm)) return false;
+                string activeTitle = active.GetTitle();
+                int docType = Path.GetExtension(path).Equals(".sldasm", StringComparison.OrdinalIgnoreCase)
+                    ? (int)swDocumentTypes_e.swDocASSEMBLY
+                    : (int)swDocumentTypes_e.swDocPART;
+                if (app.GetOpenDocumentByName(path) == null)
+                {
+                    int openErrors = 0, openWarnings = 0;
+                    app.OpenDoc6(path, docType, (int)swOpenDocOptions_e.swOpenDocOptions_Silent, "", ref openErrors, ref openWarnings);
+                    if (!string.IsNullOrEmpty(activeTitle))
+                    {
+                        int activateErrors = 0;
+                        app.ActivateDoc3(activeTitle, false, (int)swRebuildOnActivation_e.swDontRebuildActiveDoc, ref activateErrors);
+                    }
+                }
+                var comp = asm.AddComponent5(path, (int)swAddComponentConfigOptions_e.swAddComponentConfigOptions_CurrentSelectedConfig,
+                    "", false, "", 0.0, 0.0, 0.0);
+                return comp != null;
+            }
+            catch (Exception) { return false; }
         }
     }
 }

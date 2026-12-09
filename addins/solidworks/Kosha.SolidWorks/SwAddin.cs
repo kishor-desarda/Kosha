@@ -19,22 +19,24 @@ namespace Kosha.SolidWorks
     {
         ISldWorks app;
         TaskpaneView pane;
-        KoshaTaskPane control;
+        KoshaWebTaskPane control;
 
         public bool ConnectToSW(object ThisSW, int Cookie)
         {
-            app = (ISldWorks)ThisSW;
-            app.SetAddinCallbackInfo2(0, this, Cookie);
             try
             {
+                app = (ISldWorks)ThisSW;
+                app.SetAddinCallbackInfo2(0, this, Cookie);
                 string icon = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(typeof(SwAddin).Assembly.Location), "kosha.bmp");
                 pane = app.CreateTaskpaneView2(System.IO.File.Exists(icon) ? icon : "", "Kosha");
-                control = new KoshaTaskPane(new SolidWorksHost(app));
+                control = new KoshaWebTaskPane(new SolidWorksHost(app));
                 control.CreateControl();
                 pane.DisplayWindowFromHandlex64(control.Handle.ToInt64());
                 var events = (SldWorks)app;
                 events.ActiveDocChangeNotify += OnActiveDocChange;
+                events.ActiveModelDocChangeNotify += OnActiveModelDocChange;
                 events.FileOpenPostNotify += OnFileOpen;
+                events.FileNewNotify2 += OnFileNew;
             }
             catch (Exception ex)
             {
@@ -44,16 +46,17 @@ namespace Kosha.SolidWorks
             return true;
         }
 
-        int OnActiveDocChange()
-        {
-            if (control != null) control.RefreshStatus();
-            return 0;
-        }
+        // DSldWorksEvents callback shapes: ActiveDocChangeNotify() and ActiveModelDocChangeNotify() take no
+        // arguments, FileOpenPostNotify(string) one, FileNewNotify2(object, int, string) three; all return int.
+        int OnActiveDocChange() { RefreshPane(); return 0; }
+        int OnActiveModelDocChange() { RefreshPane(); return 0; }
+        int OnFileOpen(string fileName) { RefreshPane(); return 0; }
+        int OnFileNew(object newDoc, int docType, string templateName) { RefreshPane(); return 0; }
 
-        int OnFileOpen(string fileName)
+        void RefreshPane()
         {
-            if (control != null) control.RefreshStatus();
-            return 0;
+            try { if (control != null) control.RefreshStatus(); }
+            catch (Exception) { }
         }
 
         // Every handler entered from SolidWorks catches its own errors (development guide 6.4); the pane does the same.
@@ -62,16 +65,21 @@ namespace Kosha.SolidWorks
         {
             try
             {
-                var events = (SldWorks)app;
-                events.ActiveDocChangeNotify -= OnActiveDocChange;
-                events.FileOpenPostNotify -= OnFileOpen;
-                if (pane != null) pane.DeleteView();
-                if (control != null) control.Dispose();
+                if (app != null)
+                {
+                    var events = (SldWorks)app;
+                    events.ActiveDocChangeNotify -= OnActiveDocChange;
+                    events.ActiveModelDocChangeNotify -= OnActiveModelDocChange;
+                    events.FileOpenPostNotify -= OnFileOpen;
+                    events.FileNewNotify2 -= OnFileNew;
+                }
             }
             catch (Exception) { }
+            try { if (pane != null) pane.DeleteView(); } catch (Exception) { }
+            try { if (control != null) control.Dispose(); } catch (Exception) { }
             pane = null;
             control = null;
-            if (app != null) Marshal.ReleaseComObject(app);
+            try { if (app != null) Marshal.ReleaseComObject(app); } catch (Exception) { }
             app = null;
             GC.Collect();
             GC.WaitForPendingFinalizers();

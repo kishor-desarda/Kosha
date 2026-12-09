@@ -326,8 +326,9 @@ class Scope:
         out += (f" AND ({alias}.item_id IS NULL OR {alias}.item_id NOT IN "
                 f"(SELECT i.id FROM items i WHERE {self._item_sql}))")
         if self.vendor:
-            out += (f" AND {alias}.item_id IN (SELECT item_id FROM project_items WHERE project_id IN "
-                    f"({_ids(self.my_projects) or 0}))")
+            pids = _ids(self.my_projects) or 0
+            out += (f" AND ({alias}.item_id IN (SELECT item_id FROM project_items WHERE project_id IN ({pids})) "
+                    f"OR {alias}.id IN (SELECT document_id FROM project_documents WHERE project_id IN ({pids})))")
         return out
 
     def folders(self, alias: str = "f") -> str:
@@ -353,8 +354,15 @@ class Scope:
             return True
         if doc["folder_id"] in self.hidden_folders:
             return False
-        if self.vendor and not doc.get("item_id"):
-            return False
+        if self.vendor:
+            pids = _ids(self.my_projects)
+            if pids and db.scalar(
+                f"SELECT 1 FROM project_documents WHERE document_id = ? AND project_id IN ({pids})",
+                (doc["id"],),
+            ):
+                return True
+            if not doc.get("item_id"):
+                return False
         return self.can_see_item(doc.get("item_id"))
 
     def can_see_folder(self, folder_id: int) -> bool:

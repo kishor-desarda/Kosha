@@ -7,6 +7,8 @@ At every release Kosha makes, for the released version of the file:
   converter made at check-in): a green stamp *Released — Rev B — 10-Oct-2026 — <approver>* on every page.
 * **Release sheet:** one page that records the part, the revision, who released it, when and through which change
   order, and the files released with it (version and fingerprint).
+* **STEP model and flat-pattern DXF:** neutral files the CAD add-in exported at check-in, or an unattended CAD
+  computer made later, kept with the version so a vendor gets the neutral file of the exact revision.
 
 Outputs are stored as files linked to the revision and version they came from, so a PDF can never be mistaken for
 another revision. Making them never blocks or undoes a release: a failure is recorded and an approver can make them
@@ -21,11 +23,12 @@ import logging
 from datetime import date, datetime
 from pathlib import PurePath
 
-from . import db, store, watermark
+from . import cad_jobs, db, store, watermark
 from .web import not_found
 
 log = logging.getLogger("kosha.outputs")
-KINDS = {"released_pdf": "Stamped PDF", "release_sheet": "Release sheet"}
+KINDS = {"released_pdf": "Stamped PDF", "release_sheet": "Release sheet",
+         "released_step": "STEP model", "released_dxf": "Flat-pattern DXF"}
 
 
 def _day(at: str | None = None) -> str:
@@ -45,8 +48,13 @@ def superseded_by(d: dict, revision: str) -> str | None:
 def _source_pdf(d: dict, v: dict) -> bytes | None:
     if d["ext"] == "pdf" and store.exists(v["blob_sha"]):
         return store.read_bytes(v["blob_sha"])
+    if v["viewer_kind"] == "pdf" and v["viewer_sha"] and store.exists(v["viewer_sha"]):
+        return store.read_bytes(v["viewer_sha"])
     if v["preview_kind"] == "pdf" and v["preview_sha"] and store.exists(v["preview_sha"]):
         return store.read_bytes(v["preview_sha"])
+    pdf = cad_jobs.find_deriv(d["id"], v["version"], "pdf")      # made by a CAD computer after check-in
+    if pdf and store.exists(pdf["blob_sha"]):
+        return store.read_bytes(pdf["blob_sha"])
     return None
 
 
@@ -81,7 +89,7 @@ def make(doc_id: int, user: dict) -> list[dict]:
 
     src = _source_pdf(d, v)
     if src is None:
-        if d["ext"] == "pdf" or v["preview_kind"] == "pdf":
+        if d["ext"] == "pdf" or v["viewer_kind"] == "pdf" or v["preview_kind"] == "pdf":
             _save(d, v, "released_pdf", f"{stem} Rev {d['revision']}.pdf", None, user["id"],
                   "The PDF is not available on the server.")
     else:
@@ -111,8 +119,35 @@ def make(doc_id: int, user: dict) -> list[dict]:
                             "The fingerprints identify the exact files released.")
     _save(d, v, "release_sheet", f"{stem} Rev {d['revision']} release sheet.pdf", sheet, user["id"],
           "" if sheet else "The release sheet could not be written (pdfium is not installed).")
+    for deriv_kind, out_kind, ext in (("step", "released_step", "step"), ("dxf", "released_dxf", "dxf")):
+        deriv = cad_jobs.find_deriv(d["id"], v["version"], deriv_kind)
+        if not deriv:
+            continue
+        data = store.read_bytes(deriv["blob_sha"]) if store.exists(deriv["blob_sha"]) else None
+        _save(d, v, out_kind, f"{stem} Rev {d['revision']}.{ext}", data, user["id"],
+              "" if data else "The neutral file is missing on the server.")
     db.audit(user["id"], "release_outputs", "document", doc_id, f"{d['filename']} rev {d['revision']}")
     return listing(doc_id)
+
+
+def _enqueue_missing_neutrals(doc_id: int, user: dict) -> None:
+    """With ``auto_cad_jobs`` on, ask an unattended CAD computer for the neutral file the release could not ship."""
+    if not db.get_setting("auto_cad_jobs"):
+        return
+    d = db.one("SELECT id, ext, latest_version FROM documents WHERE id = ? AND deleted = 0", (doc_id,))
+    if not d or d["ext"] not in ("sldprt", "sldasm", "slddrw"):
+        return
+    v = db.one("SELECT * FROM versions WHERE document_id = ? AND version = ?", (doc_id, d["latest_version"]))
+    if not v:
+        return
+    if d["ext"] == "slddrw":
+        kinds = ["pdf"] if _source_pdf(d, v) is None else []
+    else:
+        kinds = ["step"] if cad_jobs.find_deriv(doc_id, d["latest_version"], "step") is None else []
+    if not kinds or db.one("SELECT id FROM cad_jobs WHERE document_id = ? AND version = ? AND "
+                           "status IN ('queued', 'running')", (doc_id, d["latest_version"])):
+        return
+    cad_jobs.enqueue(doc_id, kinds, user["id"])
 
 
 def on_release(doc_id: int, user: dict) -> None:
@@ -121,6 +156,10 @@ def on_release(doc_id: int, user: dict) -> None:
         make(doc_id, user)
     except Exception:
         log.exception("Could not make the release outputs of file %s", doc_id)
+    try:
+        _enqueue_missing_neutrals(doc_id, user)
+    except Exception:
+        log.exception("Could not enqueue a CAD export for file %s", doc_id)
 
 
 def listing(doc_id: int) -> list[dict]:
@@ -148,6 +187,10 @@ def content(output_id: int, user: dict) -> tuple[bytes, str, dict]:
         raise not_found("This output was not made. An approver can make it again from the file's page.")
     access.check_download()
     data = store.read_bytes(r["blob_sha"])
+    if PurePath(r["filename"]).suffix.lower() != ".pdf":      # STEP and DXF leave as they are
+        db.audit(user["id"], "download", "document", d["id"],
+                 f"{KINDS.get(r['kind'], r['kind'])} rev {r['revision']} v{r['version']}")
+        return data, r["filename"], r
     marked = watermark.printed_line(data, f"Uncontrolled when printed — {_day()}") or data
     newer = superseded_by(d, r["revision"])
     if newer:

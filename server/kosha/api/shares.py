@@ -10,7 +10,8 @@ from .. import shares
 from ..signin import client_ip
 from ..web import Req, api
 
-MIME = {"pdf": "application/pdf", "svg": "image/svg+xml", "png": "image/png", "jpg": "image/jpeg"}
+MIME = {"pdf": "application/pdf", "svg": "image/svg+xml", "png": "image/png", "jpg": "image/jpeg",
+        "step": "model/step", "stp": "model/step", "dxf": "image/vnd.dxf"}
 # a shared file never runs as part of Kosha's pages
 SAFE = {"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
         "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:"}
@@ -69,6 +70,7 @@ def download(req: Req):
 
 @api("GET", "/api/share/{token}/outputs/{output:int}", role=None, auth=False)
 def download_output(req: Req):
-    """The PDF stamped at release, for a shared file's revision."""
+    """A release output (stamped PDF, STEP or flat-pattern DXF) of a shared file's revision."""
     data, name = shares.output(req.params["token"], req.q("key"), req.int_param("output"))
-    return _send(data, "pdf", name, False)
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    return _send(data, ext, name, False)

@@ -325,6 +325,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # released PDFs leave Kosha with a line naming the person, the date and this wording (specification 15.3)
     "watermark_downloads": True,
     "watermark_text": "Company confidential",
+    # a release that could not ship STEP or a PDF asks an unattended CAD computer to make it (cad_jobs)
+    "auto_cad_jobs": False,
     # days a deleted file can be put back by the person who deleted it (afterwards an admin can)
     "recycle_bin_days": 30,
     "company_name": "",

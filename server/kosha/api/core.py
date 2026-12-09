@@ -211,9 +211,10 @@ def update_user(req: Req):
 PUBLIC_SETTINGS = ("part_number_regex", "revision_skip_letters", "first_revision", "require_eco_for_release",
                    "company_name", "default_theme", "revision_scheme", "four_eyes_categories",
                    "allow_self_approval_with_reason", "obsolete_needs_change_order", "api_rate_limit_per_minute",
-                   "recycle_bin_days", "watermark_downloads", "watermark_text")
+                   "recycle_bin_days", "watermark_downloads", "watermark_text", "allow_unreleased_machines",
+                   "auto_cad_jobs")
 BOOL_SETTINGS = ("require_eco_for_release", "allow_self_approval_with_reason", "obsolete_needs_change_order",
-                 "watermark_downloads")
+                 "watermark_downloads", "allow_unreleased_machines", "auto_cad_jobs")
 
 
 @api("GET", "/api/settings")

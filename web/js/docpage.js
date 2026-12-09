@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // File details page and item (part master) page.
 import {
-  S, h, mount, clear, icon, get, post, patch, toast, fail, dialog, confirmDlg, stateChip, typeChip, fmtDate, ago, fmtSize,
+  S, h, mount, clear, icon, get, post, patch, del, toast, fail, dialog, confirmDlg, stateChip, typeChip, fmtDate, ago, fmtSize,
   fileUrl, downloadDoc, tabs, can, thumb, STATE_PLAIN, keepDraft,
 } from './core.js';
 import { openViewer } from './viewer.js';
@@ -122,7 +122,8 @@ function overview(c, d, reload) {
     Object.keys(tb).length ? h('div', null, h('h3', { style: { margin: '6px 0' } }, 'Title block'),
       h('dl', { class: 'props' }, Object.entries(tb).flatMap(([k, v]) => [h('dt', null, k.replace(/_/g, ' ')), h('dd', null, v)]))) : null,
     d.meta?.references?.length ? h('div', null, h('h3', { style: { margin: '6px 0' } }, `Referenced files (${d.meta.references.length})`),
-      h('div', { class: 'small mono' }, d.meta.references.join(', '))) : null);
+      h('div', { class: 'small mono' }, d.meta.references.join(', '))) : null,
+    docProjectsBox(d, reload));
   const right = it ? h('div', { class: 'col', style: { flex: '1 1 320px', gap: '12px' } },
     h('div', { class: 'row' }, h('h2', null, 'Part'), h('span', { class: 'spacer' }), h('a', { class: 'btn sm', href: `#/item/${it.id}` }, 'Open part')),
     h('dl', { class: 'props' }, [
@@ -141,6 +142,37 @@ function overview(c, d, reload) {
 }
 
 // What an accepted AI suggestion may not change for this person (the same rules as the Save button).
+function docProjectsBox(d, reload) {
+  const projs = d.projects || [];
+  const eng = can('engineer') && S.user.kind !== 'vendor';
+  const box = h('div', { class: 'col', style: { gap: '8px', marginTop: '6px' } },
+    h('h3', { style: { margin: '0' } }, `Projects (${projs.length})`),
+    projs.length ? h('div', { class: 'row wrap', style: { gap: '6px' } }, projs.map(p => h('span', { class: 'chip st-open', style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+      h('a', { href: `#/project/${p.id}`, class: 'mono', style: { color: 'inherit', textDecoration: 'none' }, title: p.name }, p.code),
+      eng && p.linked ? h('button', {
+        style: { border: 0, background: 'none', padding: 0, cursor: 'pointer', color: 'inherit', display: 'inline-flex' },
+        title: `Unlink from ${p.code}`, 'aria-label': `Unlink from ${p.code}`,
+        onclick: async () => { try { await del(`/api/projects/${p.id}/documents/${d.id}`); toast('Unlinked from project', 'ok'); reload(); } catch (e) { fail(e); } },
+      }, icon('x', 12)) : null)))
+      : h('div', { class: 'small muted' }, 'Not linked to any project yet.'));
+  if (eng) {
+    const sel = h('select', { class: 'input', style: { maxWidth: '280px' }, 'aria-label': 'Link to project' }, h('option', { value: '' }, 'Link to a project…'));
+    get('/api/projects?limit=500').then(r => {
+      const linked = new Set(projs.filter(x => x.linked).map(x => x.id));
+      for (const p of r.projects) {
+        if (linked.has(p.id)) continue;
+        sel.appendChild(h('option', { value: String(p.id) }, `${p.code}${p.name ? ` — ${p.name}` : ''}`));
+      }
+    }).catch(() => {});
+    const btn = h('button', { class: 'btn sm', onclick: async () => {
+      if (!sel.value) return;
+      try { await post(`/api/projects/${sel.value}/documents`, { document_id: d.id }); toast('Linked to project', 'ok'); reload(); } catch (e) { fail(e); }
+    } }, icon('link', 14), 'Link');
+    box.appendChild(h('div', { class: 'row wrap' }, sel, btn));
+  }
+  return box;
+}
+
 function lockedFor(it) {
   if (it.state !== 'released' || can('approver')) return {};
   const why = 'This part is released: only an approver can change its description or material, or start a new revision.';
@@ -166,10 +198,23 @@ async function outputsTab(c, d) {
         e.target.disabled = true;
         try { draw((await post(`/api/documents/${d.id}/outputs`)).outputs); toast('Outputs made again', 'ok'); } catch (ex) { fail(ex); e.target.disabled = false; }
       } }, icon('refresh', 14), `Make again for Rev ${d.revision}`) : null;
+    const cadKinds = { sldprt: ['step', 'dxf'], sldasm: ['step'], slddrw: ['pdf'] }[d.ext];
+    const cadOutput = { sldprt: 'released_step', sldasm: 'released_step', slddrw: 'released_pdf' }[d.ext];
+    const missingNeutral = !!cadKinds && d.state !== 'obsolete'
+      && !(d.ext === 'slddrw' && d.viewer_kind === 'pdf')
+      && !list.some(o => o.kind === cadOutput);
+    const queue = can('engineer') && S.user.kind !== 'vendor' && missingNeutral
+      ? h('button', { class: 'btn sm', title: 'Ask the unattended CAD computer to make the PDF, STEP or flat-pattern DXF this file is missing', onclick: async e => {
+        e.target.disabled = true;
+        try {
+          await post('/api/addin/jobs', { document_id: d.id, kinds: cadKinds });
+          toast('CAD export queued. The unattended CAD computer will make it.', 'ok');
+        } catch (ex) { fail(ex); e.target.disabled = false; }
+      } }, icon('refresh', 14), 'Queue CAD export') : null;
     mount(c,
       h('div', { class: 'row wrap', style: { marginBottom: '10px' } },
         h('p', { class: 'muted small', style: { margin: 0, flex: 1 } }, 'Made at every release: the PDF stamped "Released — Rev — date — approver", and a release sheet with the files and their fingerprints. Downloads carry "Uncontrolled when printed" and the date; older revisions carry a red Superseded band.'),
-        remake),
+        queue, remake),
       list.length ? h('table', { class: 'tbl' },
         h('thead', null, h('tr', null, ['Output', 'Revision', 'Version', 'Made', 'Size', ''].map(t => h('th', null, t)))),
         h('tbody', null, list.map(o => h('tr', null,
@@ -262,6 +307,78 @@ function releaseWithReason(d, A, doAct) {
 }
 
 // ------------------------------------------------------------------ item page
+// Custom and CAD properties kept with the part as name = value. Engineers edit them here; everyone else reads them.
+function customPropsPanel(it, reload) {
+  const editable = can('engineer');
+  const props = { ...(it.props || {}) };
+  const text = v => (v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v));
+  let filter = '';
+  const title = h('h2');
+  const filterInput = h('input', { class: 'input', type: 'search', placeholder: 'Filter properties…', 'aria-label': 'Filter properties' });
+  filterInput.addEventListener('input', () => { filter = filterInput.value; drawTable(); });
+  const filterBox = h('div', { style: { maxWidth: '360px' } });
+  const tableBox = h('div');
+  const foot = h('div', { class: 'col', style: { gap: '10px' } });
+  const addName = editable ? h('input', { class: 'input mono', placeholder: 'Property name', 'aria-label': 'New property name' }) : null;
+  const addValue = editable ? h('input', { class: 'input', placeholder: 'Value', 'aria-label': 'New property value' }) : null;
+  const add = () => {
+    const name = addName.value.trim();
+    if (!name) { toast('Write the property name first.', 'err'); return; }
+    props[name] = addValue.value;
+    addName.value = '';
+    addValue.value = '';
+    filter = '';
+    filterInput.value = '';
+    draw();
+  };
+  const save = h('button', { class: 'btn primary', onclick: async () => {
+    const updated = {};
+    for (const [k, v] of Object.entries(props)) if (k.trim()) updated[k.trim()] = text(v);
+    try {
+      save.disabled = true;
+      await patch(`/api/items/${it.id}`, { props: updated, replace_props: true });
+      toast('Saved', 'ok');
+      reload();
+    } catch (e) { fail(e); } finally { save.disabled = false; }
+  } }, 'Save custom properties');
+
+  const drawTable = () => {
+    const keys = Object.keys(props).sort((a, b) => a.localeCompare(b));
+    const needle = filter.trim().toLowerCase();
+    const shown = needle ? keys.filter(k => k.toLowerCase().includes(needle) || text(props[k]).toLowerCase().includes(needle)) : keys;
+    if (!keys.length) { mount(tableBox, h('div', { class: 'empty', style: { padding: '18px 8px' } }, 'No custom or CAD properties recorded yet.')); return; }
+    if (!shown.length) { mount(tableBox, h('div', { class: 'empty', style: { padding: '18px 8px' } }, `No properties match “${filter.trim()}”.`)); return; }
+    mount(tableBox, h('table', { class: 'tbl' },
+      h('thead', null, h('tr', null, h('th', null, 'Property'), h('th', null, 'Value'), editable ? h('th', null, '') : null)),
+      h('tbody', null, shown.map(k => h('tr', null,
+        h('td', { class: 'mono' }, k),
+        h('td', null, editable
+          ? h('input', { class: 'input', value: text(props[k]), 'aria-label': `Value of ${k}`, oninput: e => { props[k] = e.currentTarget.value; } })
+          : text(props[k])),
+        editable ? h('td', { class: 'nowrap', style: { width: '48px' } }, h('button', {
+          class: 'btn sm ghost', title: `Remove ${k}`, 'aria-label': `Remove ${k}`,
+          onclick: () => { delete props[k]; draw(); },
+        }, icon('x', 14))) : null)))));
+  };
+
+  const draw = () => {
+    title.textContent = `Custom & CAD properties (${Object.keys(props).length})`;
+    mount(filterBox, Object.keys(props).length ? filterInput : null);
+    drawTable();
+    if (editable) {
+      mount(foot,
+        h('div', { class: 'row wrap' }, addName, addValue, h('button', { class: 'btn', onclick: add }, icon('plus', 14), 'Add property')),
+        h('div', null, save));
+    }
+  };
+
+  const section = h('section', { class: 'panel' },
+    h('div', { class: 'panel-h' }, title),
+    h('div', { class: 'panel-b col', style: { gap: '10px' } }, filterBox, tableBox, foot));
+  draw();
+  return section;
+}
+
 export async function renderItem(container, [id], _p, { setTitle }) {
   const load = async () => {
     const r = await get(`/api/items/${id}`);
@@ -297,6 +414,7 @@ export async function renderItem(container, [id], _p, { setTitle }) {
             try { await patch(`/api/items/${it.id}`, body); toast('Saved', 'ok'); load(); } catch (e) { fail(e); }
           } }, 'Save')) : null,
           classifyBox('item', it.id, { onApplied: load, locked: lockedFor(it) }))),     // AI suggestions, only when switched on
+        customPropsPanel(it, load),
         masterPanel(r, load),
         oemPanel(r, load),
         h('section', { class: 'panel' }, h('div', { class: 'panel-h' }, h('h2', null, `Files (${r.documents.length})`)),
