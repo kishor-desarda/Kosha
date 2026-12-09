@@ -119,6 +119,10 @@ def list_documents(req: Req):
     if req.q("item_id"):
         where.append("d.item_id = ?")
         params.append(int(req.q("item_id")))
+    if req.q("q"):
+        for tok in str(req.q("q")).split():
+            where.append("(d.filename LIKE ? OR d.part_number LIKE ? OR d.description LIKE ?)")
+            params += [f"%{tok}%"] * 3
     limit = min(int(req.q("limit", 200)), 1000)
     docs = db.rows(DOC_SELECT + "WHERE " + " AND ".join(where) + " ORDER BY d.updated_at DESC LIMIT ?", [*params, limit])
     return {"documents": _with_preview(docs, lifecycle.user_names())}
@@ -233,9 +237,11 @@ def document(req: Req):
     cos = db.rows("SELECT c.id, c.number, c.title, c.state, ci.action FROM co_items ci JOIN change_orders c ON "
                   "c.id = ci.co_id WHERE ci.document_id = ? ORDER BY c.id DESC", (did,))
     latest = versions[0] if versions else None
+    from .. import projects
     out.update({
         "path": lifecycle.folder_path(d["folder_id"]), "versions": versions, "events": events, "item": item,
         "related": related, "where_used": where_used, "bom": bom, "changes": cos,
+        "projects": projects.projects_of_document(did),
         "legacy_refs": db.rows("SELECT kind, value FROM legacy_refs WHERE document_id = ? ORDER BY id", (did,)),
         "actions": actions_for(d, req.user), "preview_kind": latest["preview_kind"] if latest else None,
         "viewer_kind": latest["viewer_kind"] if latest else None, "meta": latest["meta"] if latest else {},

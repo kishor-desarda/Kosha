@@ -173,7 +173,7 @@ def _event(doc: dict, to_state: str, user_id, comment="", co_id=None, from_state
 
 
 def _link_item(part_number: str, description: str, dtype: str, user_id, material: str = "",
-               extra: dict | None = None) -> int | None:
+               extra: dict | None = None, uom: str = "", make_buy: str = "") -> int | None:
     if not part_number:
         return None
     item = db.one("SELECT * FROM items WHERE part_number = ? COLLATE NOCASE", (part_number,))
@@ -182,8 +182,13 @@ def _link_item(part_number: str, description: str, dtype: str, user_id, material
         upd = {}
         if description and not item["description"]:
             upd["description"] = description
-        if material and not item["material"]:
+        # the CAD file's standard properties are authoritative on check-in
+        if material:
             upd["material"] = material
+        if uom:
+            upd["uom"] = uom
+        if make_buy:
+            upd["make_buy"] = make_buy
         if dtype == "assembly" and item["item_type"] == "part":
             upd["item_type"] = "assembly"
         if extra:
@@ -206,14 +211,19 @@ def _link_item(part_number: str, description: str, dtype: str, user_id, material
             weight = float(extra["weight_kg"])
         except (TypeError, ValueError):
             weight = None
-    return db.insert("items", {
+    row = {
         "part_number": part_number, "description": description or "",
         "item_type": "assembly" if dtype == "assembly" else "part",
         "material": material or "", "revision": first, "state": "in_work",
         "weight_kg": weight,
         "props_json": json.dumps({k: v for k, v in (extra or {}).items() if v not in (None, "")}),
         "created_by": user_id, "created_at": now, "updated_at": now,
-    })
+    }
+    if uom:
+        row["uom"] = uom
+    if make_buy:
+        row["make_buy"] = make_buy
+    return db.insert("items", row)
 
 
 def checkin(user: dict, folder_id: int, filename: str, stream: BinaryIO, comment: str = "",
@@ -301,8 +311,16 @@ def checkin(user: dict, folder_id: int, filename: str, stream: BinaryIO, comment
 
     now = db.now()
     extra_item = {k: props.get(k) for k in ("weight_kg", "finish", "vendor", "standard") if props.get(k)}
+    custom = props.get("custom_props")
+    if isinstance(custom, dict):     # every CAD property Kosha has no standard field for
+        extra_item.update({str(k)[:80]: str(v)[:500] for k, v in custom.items()
+                           if str(k).strip() and v not in (None, "")})
+    uom = str(props.get("uom") or "").strip()
+    make_buy = str(props.get("make_buy") or "").strip().lower()
+    if make_buy not in ("make", "buy"):
+        make_buy = ""
     with db.tx():
-        item_id = _link_item(part_number, description, dtype, user["id"], material, extra_item)
+        item_id = _link_item(part_number, description, dtype, user["id"], material, extra_item, uom, make_buy)
         if existing:
             doc_id = existing["id"]
             version = existing["latest_version"] + 1

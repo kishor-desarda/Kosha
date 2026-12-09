@@ -103,6 +103,17 @@ namespace Kosha.Client
         public Task<DocStatus> StatusAsync(string folder, string fileName, CancellationToken ct = default) =>
             GetAsync<DocStatus>("/api/addin/status?folder=" + Uri.EscapeDataString(folder) + "&filename=" + Uri.EscapeDataString(fileName), ct);
 
+        /// <summary>
+        /// The property values Kosha wants written into a checked-in file (part number, revision, project, who
+        /// checked and approved it), named as the server's property map says. Empty when there is nothing to write.
+        /// </summary>
+        public async Task<Dictionary<string, string>> WritebackAsync(int documentId, CancellationToken ct = default)
+        {
+            var r = await GetAsync<JObject>("/api/addin/writeback?document_id=" + documentId.ToString(CultureInfo.InvariantCulture), ct)
+                .ConfigureAwait(false);
+            return r?["properties"]?.ToObject<Dictionary<string, string>>() ?? new Dictionary<string, string>();
+        }
+
         public Task<DocStatus> CheckOutAsync(string folder, string fileName, CancellationToken ct = default) =>
             PostAsync<DocStatus>("/api/addin/checkout", new { folder, filename = fileName }, ct);
 
@@ -161,6 +172,10 @@ namespace Kosha.Client
             form.Add(new StringContent(JsonConvert.SerializeObject(r.Properties ?? new Dictionary<string, string>()), Encoding.UTF8), "props");
             if (!string.IsNullOrEmpty(r.Configuration)) form.Add(new StringContent(r.Configuration, Encoding.UTF8), "configuration");
             if (r.Structure != null) form.Add(new StringContent(JsonConvert.SerializeObject(r.Structure), Encoding.UTF8), "structure");
+            if (r.Configurations != null && r.Configurations.Count > 0)
+                form.Add(new StringContent(JsonConvert.SerializeObject(r.Configurations), Encoding.UTF8), "configurations");
+            if (r.CutList != null && r.CutList.Count > 0)
+                form.Add(new StringContent(JsonConvert.SerializeObject(r.CutList), Encoding.UTF8), "cut_list");
             if (r.PreviewPng != null && r.PreviewPng.Length > 0)
             {
                 var pc = new ByteArrayContent(r.PreviewPng);
@@ -172,6 +187,12 @@ namespace Kosha.Client
                 var mc = new ByteArrayContent(r.MeshStl);
                 mc.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
                 form.Add(mc, "mesh", "mesh.stl");
+            }
+            if (r.DrawingPdf != null && r.DrawingPdf.Length > 0)
+            {
+                var dc = new ByteArrayContent(r.DrawingPdf);
+                dc.Headers.ContentType = new MediaTypeHeaderValue("application/pdf");
+                form.Add(dc, "pdf", "drawing.pdf");
             }
             var req = new HttpRequestMessage(HttpMethod.Post, Url("/api/addin/checkin")) { Content = form };
             return JsonConvert.DeserializeObject<DocStatus>(await SendAsync(req, ct).ConfigureAwait(false));

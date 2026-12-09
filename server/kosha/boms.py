@@ -219,6 +219,71 @@ def generate_from_document(user: dict, doc_id: int) -> dict:
             "quantities_verified": bool(structure)}
 
 
+def _number(value) -> float | None:
+    if value in (None, ""):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def generate_from_cut_list(user: dict, doc_id: int, cut_list: list[dict]) -> dict:
+    """Build the EBOM of a weldment part from what SolidWorks folded into its cut list: one line per body."""
+    d = lifecycle.doc_or_404(doc_id)
+    if d["doc_type"] != "part":
+        raise bad("Choose a SolidWorks part (.SLDPRT) with a weldment cut list to generate a BOM.")
+    if not d["item_id"]:
+        raise bad("The part has no part number yet. Add one in its properties first.")
+    from . import cad_props
+    parent_pn = db.scalar("SELECT part_number FROM items WHERE id = ?", (d["item_id"],)) or d["part_number"]
+    by_pn: dict[str, dict] = {}
+    new_lines: list[dict] = []
+    for idx, body in enumerate(cut_list, start=1):
+        if not isinstance(body, dict):
+            continue
+        raw_pn = str(body.get("part_number") or "").strip()
+        pn = "" if cad_props._is_unresolved_cad_token(raw_pn) else raw_pn.upper()
+        pn = pn or f"{parent_pn}-CL{idx:02d}"
+        description = str(body.get("description") or "").strip()
+        material = str(body.get("material") or "").strip()
+        profile = str(body.get("profile") or "").strip()
+        length = _number(body.get("length_mm"))
+        mass = _number(body.get("mass_kg"))
+        qty = _number(body.get("qty"))
+        if qty is None or qty <= 0:
+            qty = 1.0
+        if pn in by_pn:
+            by_pn[pn]["qty"] += qty
+            continue
+        props = {"CutListLength_mm": f"{length:g}"} if length is not None else {}
+        if profile:
+            props["CutListProfile"] = profile
+        item_id = ensure_item(pn, description, user["id"], material=material)
+        item = db.one("SELECT description, props_json FROM items WHERE id = ?", (item_id,))
+        merged = json.loads(item["props_json"] or "{}")
+        merged.update(props)
+        upd = {"props_json": json.dumps(merged), "updated_at": db.now()}
+        if material:
+            upd["material"] = material
+        if mass is not None:
+            upd["weight_kg"] = mass
+        if description and not item["description"]:
+            upd["description"] = description
+        db.update("items", item_id, upd)
+        line = {"part_number": pn, "description": description, "qty": qty, "material": material,
+                "find_number": str(len(new_lines) + 1)}
+        if length is not None:
+            line["note"] = f"L={length:g} mm"
+        by_pn[pn] = line
+        new_lines.append(line)
+    if not new_lines:
+        raise bad("The cut list is empty.")
+    bom_id = create(user["id"], d["item_id"], d["revision"], "solidworks")
+    set_lines(user["id"], bom_id, new_lines, "solidworks")
+    return {"bom_id": bom_id, "lines": len(new_lines), "source": "solidworks"}
+
+
 # ---------------------------------------------------------------- import --
 
 HEADER_ALIASES = {
