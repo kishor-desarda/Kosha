@@ -219,10 +219,30 @@ namespace Kosha.SolidWorks
         public byte[] ExportDrawingPdf(CadDocument doc) =>
             doc != null && doc.Kind == CadDocumentKind.Drawing ? ExportCopy(doc, ".pdf") : null;
 
-        /// <summary>The STEP model of a part or assembly; a drawing has none.</summary>
+        /// <summary>The STEP model of a part or assembly; returns null for drawings or empty models (avoids modal Export dialog).</summary>
         public byte[] ExportStep(CadDocument doc) =>
-            doc != null && (doc.Kind == CadDocumentKind.Part || doc.Kind == CadDocumentKind.Assembly)
+            doc != null && (doc.Kind == CadDocumentKind.Part || doc.Kind == CadDocumentKind.Assembly) && HasGeometry(doc)
                 ? ExportCopy(doc, ".step") : null;
+
+        static bool HasGeometry(CadDocument doc)
+        {
+            try
+            {
+                var m = M(doc);
+                if (m is PartDoc part)
+                {
+                    var bodies = part.GetBodies2((int)swBodyType_e.swAllBodies, true) as object[];
+                    return bodies != null && bodies.Length > 0;
+                }
+                if (m is AssemblyDoc asm)
+                {
+                    var comps = asm.GetComponents(true) as object[];
+                    return comps != null && comps.Length > 0;
+                }
+            }
+            catch (Exception) { }
+            return false;
+        }
 
         /// <summary>The flat-pattern DXF of a sheet-metal part; null for anything else.</summary>
         public byte[] ExportSheetMetalDxf(CadDocument doc)
@@ -259,6 +279,9 @@ namespace Kosha.SolidWorks
 
         public byte[] ExportMeshStl(CadDocument doc)
         {
+            if (doc == null || !HasGeometry(doc)) return null;
+            app.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swSTLShowInfoOnSave, false);
+            app.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swSTLPreview, false);
             app.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swSTLBinaryFormat, true);
             app.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swSTLComponentsIntoOneFile, true);
             app.SetUserPreferenceIntegerValue((int)swUserPreferenceIntegerValue_e.swSTLQuality, (int)swSTLQuality_e.swSTLQuality_Coarse);
