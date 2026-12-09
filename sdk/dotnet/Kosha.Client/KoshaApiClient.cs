@@ -103,8 +103,26 @@ namespace Kosha.Client
         public Task<DocStatus> StatusAsync(string folder, string fileName, CancellationToken ct = default) =>
             GetAsync<DocStatus>("/api/addin/status?folder=" + Uri.EscapeDataString(folder) + "&filename=" + Uri.EscapeDataString(fileName), ct);
 
+        /// <summary>
+        /// The property values Kosha wants written into a checked-in file (part number, revision, project, who
+        /// checked and approved it), named as the server's property map says. Empty when there is nothing to write.
+        /// </summary>
+        public async Task<Dictionary<string, string>> WritebackAsync(int documentId, CancellationToken ct = default)
+        {
+            var r = await GetAsync<JObject>("/api/addin/writeback?document_id=" + documentId.ToString(CultureInfo.InvariantCulture), ct)
+                .ConfigureAwait(false);
+            return r?["properties"]?.ToObject<Dictionary<string, string>>() ?? new Dictionary<string, string>();
+        }
+
         public Task<DocStatus> CheckOutAsync(string folder, string fileName, CancellationToken ct = default) =>
             PostAsync<DocStatus>("/api/addin/checkout", new { folder, filename = fileName }, ct);
+
+        /// <summary>
+        /// Renames and/or moves a checked-in file and (optionally) gives it another part number. Kosha answers with
+        /// the parent assemblies that use the part; the CAD add-in updates their references from them.
+        /// </summary>
+        public Task<RelocateResponse> RelocateAsync(RelocateRequest request, CancellationToken ct = default) =>
+            PostAsync<RelocateResponse>("/api/addin/relocate", request, ct);
 
         public Task<DocStatus> UndoCheckOutAsync(int documentId, CancellationToken ct = default) =>
             PostAsync<DocStatus>("/api/documents/" + documentId + "/undo-checkout", new { }, ct);
@@ -172,6 +190,12 @@ namespace Kosha.Client
                 var mc = new ByteArrayContent(r.MeshStl);
                 mc.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
                 form.Add(mc, "mesh", "mesh.stl");
+            }
+            if (r.DrawingPdf != null && r.DrawingPdf.Length > 0)
+            {
+                var dc = new ByteArrayContent(r.DrawingPdf);
+                dc.Headers.ContentType = new MediaTypeHeaderValue("application/pdf");
+                form.Add(dc, "pdf", "drawing.pdf");
             }
             var req = new HttpRequestMessage(HttpMethod.Post, Url("/api/addin/checkin")) { Content = form };
             return JsonConvert.DeserializeObject<DocStatus>(await SendAsync(req, ct).ConfigureAwait(false));

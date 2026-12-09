@@ -31,10 +31,19 @@ namespace Kosha.CadCore
             return "";
         }
 
+        static bool IsUnresolvedToken(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return true;
+            string s = value.Trim();
+            string u = s.Trim('"').ToUpperInvariant();
+            return (s.StartsWith("\"") && s.EndsWith("\"") && u.StartsWith("SW-"))
+                   || u.StartsWith("$PRP:") || u.StartsWith("$PRPSHEET:");
+        }
+
         public static string PartNumberOf(IDictionary<string, string> props, string path)
         {
             string pn = Pick(props, PartNumberKeys);
-            if (pn.Length > 0) return pn.ToUpperInvariant();
+            if (pn.Length > 0 && !IsUnresolvedToken(pn)) return pn.ToUpperInvariant();
             var m = FileNamePattern.Match(System.IO.Path.GetFileNameWithoutExtension(path ?? "") ?? "");
             return m.Success ? m.Groups[1].Value.ToUpperInvariant() : "";
         }

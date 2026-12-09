@@ -10,7 +10,7 @@ using SolidWorks.Interop.swconst;
 namespace Kosha.SolidWorks
 {
     /// <summary>SolidWorks answers for the shared CAD core. Called on SolidWorks' main thread only.</summary>
-    public sealed class SolidWorksHost : ICadHost
+    public sealed class SolidWorksHost : ICadHost, ICadHostWorkspace, ICadHostPdf, ICadHostReferences
     {
         readonly ISldWorks app;
 
@@ -63,17 +63,56 @@ namespace Kosha.SolidWorks
                 {
                     string name = Convert.ToString(n);
                     mgr.Get6(name, false, out string val, out string resolved, out bool _, out bool _);
-                    string v = string.IsNullOrEmpty(resolved) ? val : resolved;
+                    string v = ResolveSwToken(doc, string.IsNullOrEmpty(resolved) ? val : resolved);
                     if (!string.IsNullOrEmpty(v)) result[name] = v;
                 }
             }
             return result;
         }
 
+        static string ResolveSwToken(ModelDoc2 doc, string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return "";
+            string trimmed = value.Trim();
+            string clean = trimmed.Trim('"');
+            if (clean.StartsWith("$PRP:", StringComparison.OrdinalIgnoreCase) ||
+                clean.StartsWith("$PRPSHEET:", StringComparison.OrdinalIgnoreCase))
+            {
+                int idx = clean.IndexOf(':');
+                clean = clean.Substring(idx + 1).Trim().Trim('"');
+            }
+            if (clean.Equals("SW-File Name", StringComparison.OrdinalIgnoreCase))
+            {
+                string path = doc?.GetPathName() ?? "";
+                return string.IsNullOrEmpty(path) ? (doc?.GetTitle() ?? "") : Path.GetFileNameWithoutExtension(path);
+            }
+            if (clean.Equals("SW-Author", StringComparison.OrdinalIgnoreCase))
+            {
+                try { return (doc?.SummaryInfo[(int)swSummInfoField_e.swSumInfoAuthor] ?? "").Trim(); }
+                catch (Exception) { return ""; }
+            }
+            if (clean.Equals("SW-Title", StringComparison.OrdinalIgnoreCase))
+            {
+                try { return (doc?.SummaryInfo[(int)swSummInfoField_e.swSumInfoTitle] ?? "").Trim(); }
+                catch (Exception) { return ""; }
+            }
+            if (clean.StartsWith("SW-", StringComparison.OrdinalIgnoreCase) && trimmed.StartsWith("\"") && trimmed.EndsWith("\""))
+                return "";
+            return trimmed;
+        }
+
         public void WriteProperty(CadDocument doc, string name, string value)
         {
-            var mgr = M(doc).Extension.get_CustomPropertyManager("");
-            mgr.Add3(name, (int)swCustomInfoType_e.swCustomInfoText, value, (int)swCustomPropertyAddOption_e.swCustomPropertyReplaceValue);
+            if (doc == null || string.IsNullOrEmpty(name)) return;
+            try
+            {
+                var mgr = M(doc).Extension.get_CustomPropertyManager("");
+                if (mgr == null) return;
+                // An empty value is allowed: it clears the property. Never let a COM failure reach SolidWorks.
+                mgr.Add3(name, (int)swCustomInfoType_e.swCustomInfoText, value ?? "",
+                         (int)swCustomPropertyAddOption_e.swCustomPropertyReplaceValue);
+            }
+            catch (Exception) { }
         }
 
         public string ReadMaterial(CadDocument doc) => Material(M(doc), ActiveConfiguration(doc));
@@ -160,7 +199,103 @@ namespace Kosha.SolidWorks
             return M(doc).Save3((int)swSaveAsOptions_e.swSaveAsOptions_Silent, ref e, ref w);
         }
 
+        /// <summary>Saves the open document under another path (Save As, not a copy: the document stays open there).</summary>
+        public bool SaveAs(CadDocument doc, string targetPath)
+        {
+            if (doc == null || string.IsNullOrEmpty(targetPath)) return false;
+            try
+            {
+                string dir = Path.GetDirectoryName(targetPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                int errors = 0, warnings = 0;
+                return M(doc).Extension.SaveAs(targetPath, (int)swSaveAsVersion_e.swSaveAsCurrentVersion,
+                    (int)swSaveAsOptions_e.swSaveAsOptions_Silent, null, ref errors, ref warnings);
+            }
+            catch (Exception) { return false; }
+        }
+
+        /// <summary>
+        /// Copies a single document to <paramref name="targetPath"/> and remaps its internal child references via
+        /// <see cref="ISldWorks.ReplaceReferencedDocument"/> without touching or overwriting the already-copied children.
+        /// Works even while the source document remains open in SolidWorks because <paramref name="targetPath"/> is closed.
+        /// </summary>
+        public bool CopyDocument(string sourcePath, string targetPath, IDictionary<string, string> childReferenceMap)
+        {
+            if (string.IsNullOrEmpty(sourcePath) || string.IsNullOrEmpty(targetPath) || !File.Exists(sourcePath)) return false;
+            try
+            {
+                string dir = Path.GetDirectoryName(targetPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                if (File.Exists(targetPath))
+                    File.SetAttributes(targetPath, File.GetAttributes(targetPath) & ~FileAttributes.ReadOnly);
+                // Use FileShare.ReadWrite so SolidWorks' open write-lock on sourcePath never blocks copying.
+                using (var src = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var dst = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                    src.CopyTo(dst);
+                File.SetAttributes(targetPath, File.GetAttributes(targetPath) & ~FileAttributes.ReadOnly);
+                if (childReferenceMap != null)
+                {
+                    foreach (var pair in childReferenceMap)
+                    {
+                        if (string.IsNullOrEmpty(pair.Key) || string.IsNullOrEmpty(pair.Value)) continue;
+                        if (string.Equals(pair.Key, pair.Value, StringComparison.OrdinalIgnoreCase)) continue;
+                        app.ReplaceReferencedDocument(targetPath, pair.Key, pair.Value);
+                    }
+                }
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
+        /// <summary>
+        /// Repoints an assembly or drawing at a renamed or moved child. SolidWorks replaces the reference only in a
+        /// closed document, so an open parent is closed and opened again around the call.
+        /// </summary>
+        public bool ReplaceReference(string parentPath, string oldChildPath, string newChildPath)
+        {
+            if (string.IsNullOrEmpty(parentPath) || string.IsNullOrEmpty(oldChildPath) ||
+                string.IsNullOrEmpty(newChildPath) || !File.Exists(parentPath)) return false;
+            ModelDoc2 openDocument = null;
+            string openTitle = null;
+            try
+            {
+                openDocument = app.GetOpenDocumentByName(parentPath) as ModelDoc2;
+                if (openDocument != null)
+                {
+                    openTitle = openDocument.GetTitle();
+                    app.CloseDoc(openTitle);
+                }
+                bool wasReadOnly = (File.GetAttributes(parentPath) & FileAttributes.ReadOnly) != 0;
+                if (wasReadOnly) File.SetAttributes(parentPath, File.GetAttributes(parentPath) & ~FileAttributes.ReadOnly);
+                bool replaced = app.ReplaceReferencedDocument(parentPath, oldChildPath, newChildPath);
+                if (wasReadOnly) File.SetAttributes(parentPath, File.GetAttributes(parentPath) | FileAttributes.ReadOnly);
+                if (openDocument != null) Reopen(parentPath);
+                return replaced;
+            }
+            catch (Exception)
+            {
+                if (openDocument != null)
+                {
+                    try { Reopen(parentPath); } catch (Exception) { }
+                }
+                return false;
+            }
+        }
+
+        void Reopen(string path)
+        {
+            int errors = 0, warnings = 0;
+            int type = Path.GetExtension(path).Equals(".sldasm", StringComparison.OrdinalIgnoreCase)
+                ? (int)swDocumentTypes_e.swDocASSEMBLY
+                : Path.GetExtension(path).Equals(".slddrw", StringComparison.OrdinalIgnoreCase)
+                    ? (int)swDocumentTypes_e.swDocDRAWING : (int)swDocumentTypes_e.swDocPART;
+            app.OpenDoc6(path, type, (int)swOpenDocOptions_e.swOpenDocOptions_Silent, "", ref errors, ref warnings);
+        }
+
         public byte[] ExportPreviewPng(CadDocument doc) => ExportCopy(doc, ".png");
+
+        public byte[] ExportDrawingPdf(CadDocument doc) =>
+            doc != null && doc.Kind == CadDocumentKind.Drawing ? ExportCopy(doc, ".pdf") : null;
 
         public byte[] ExportMeshStl(CadDocument doc)
         {
@@ -213,6 +348,34 @@ namespace Kosha.SolidWorks
                      : kind == CadDocumentKind.Drawing ? (int)swDocumentTypes_e.swDocDRAWING : (int)swDocumentTypes_e.swDocPART;
             int errs = 0, warns = 0;
             return Wrap(app.OpenDoc6(path, type, (int)swOpenDocOptions_e.swOpenDocOptions_Silent, "", ref errs, ref warns));
+        }
+
+        /// <summary>Inserts a part or assembly file into the active assembly, opening it silently first when needed.</summary>
+        public bool InsertComponent(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+            try
+            {
+                if (!(app.ActiveDoc is ModelDoc2 active) || !(active is AssemblyDoc asm)) return false;
+                string activeTitle = active.GetTitle();
+                int docType = Path.GetExtension(path).Equals(".sldasm", StringComparison.OrdinalIgnoreCase)
+                    ? (int)swDocumentTypes_e.swDocASSEMBLY
+                    : (int)swDocumentTypes_e.swDocPART;
+                if (app.GetOpenDocumentByName(path) == null)
+                {
+                    int openErrors = 0, openWarnings = 0;
+                    app.OpenDoc6(path, docType, (int)swOpenDocOptions_e.swOpenDocOptions_Silent, "", ref openErrors, ref openWarnings);
+                    if (!string.IsNullOrEmpty(activeTitle))
+                    {
+                        int activateErrors = 0;
+                        app.ActivateDoc3(activeTitle, false, (int)swRebuildOnActivation_e.swDontRebuildActiveDoc, ref activateErrors);
+                    }
+                }
+                var comp = asm.AddComponent5(path, (int)swAddComponentConfigOptions_e.swAddComponentConfigOptions_CurrentSelectedConfig,
+                    "", false, "", 0.0, 0.0, 0.0);
+                return comp != null;
+            }
+            catch (Exception) { return false; }
         }
     }
 }
