@@ -16,6 +16,7 @@ import { renderProducts, renderConfig, renderVariant } from './config.js';
 import { renderTransmittals } from './transmittals.js';
 import { renderCommon } from './common.js';
 import { renderAdmin, renderSearch } from './admin.js';
+import { renderAddin } from './addin.js';
 import { renderLibrary } from './library.js';
 import { renderDeviations, renderDeviation } from './deviations.js';
 import { renderQuality, renderNcr, renderCapa, renderFmea } from './quality.js';
@@ -31,12 +32,13 @@ import { renderShop } from './shop.js';
 import { renderLegacy } from './legacy.js';
 import { maybeStartTour, startTour } from './tour.js';
 
-const NAV_KEY = { home: 'nav.home', kosha: 'nav.explorer', inputs: 'nav.inputs', boms: 'nav.boms', changes: 'nav.changes',
-  deviations: 'nav.deviations', quality: 'nav.quality', erp: 'nav.erp', common: 'nav.duplicates', library: 'nav.library', projects: 'nav.my_projects' };
+const NAV_KEY = { home: 'nav.home', kosha: 'nav.explorer', projects: 'nav.projects', inputs: 'nav.inputs', boms: 'nav.boms', changes: 'nav.changes',
+  deviations: 'nav.deviations', quality: 'nav.quality', erp: 'nav.erp', common: 'nav.duplicates', library: 'nav.library' };
 const NAV = [
   ['home', 'Home', 'home', '#/home'],
   ['kosha', 'Explorer', 'kosha', '#/files'],
-  ['inputs', 'Inputs', 'layers', '#/inputs'],
+  ['projects', 'Projects', 'layers', '#/projects'],
+  ['inputs', 'Inputs', 'file', '#/inputs'],
   ['boms', 'BOMs', 'bom', '#/boms'],
   ['changes', 'Changes', 'change', '#/changes'],
   ['deviations', 'Deviations', 'warn', '#/deviations'],
@@ -84,10 +86,11 @@ const ROUTES = [
   [/^#\/library$/, 'library', () => renderLibrary],
   [/^#\/admin$/, 'admin', () => renderAdmin],
   [/^#\/search$/, 'search', () => renderSearch],
+  [/^#\/addin$/, 'kosha', () => renderAddin],
   [/^#\/inputs$/, 'inputs', () => renderInputs],
   [/^#\/input\/(\d+)$/, 'inputs', () => renderInput],
-  [/^#\/projects$/, 'inputs', () => renderProjects],
-  [/^#\/project\/(\d+)$/, 'inputs', () => renderProject],
+  [/^#\/projects$/, 'projects', () => renderProjects],
+  [/^#\/project\/(\d+)$/, 'projects', () => renderProject],
   [/^#\/ask$/, 'search', () => renderAsk],
   [/^#\/shop$/, 'search', () => renderShop],
   [/^#\/legacy\/(\d+)$/, 'admin', () => renderLegacy],
@@ -114,7 +117,8 @@ function buildShell() {
   const links = {};
   for (const [key, label, ic, href] of (isVendor() ? VENDOR_NAV : NAV)) {
     const badge = h('span', { class: 'badge', hidden: true });
-    const a = h('a', { href }, icon(ic, 22), t(NAV_KEY[key], label), badge);
+    const navKey = isVendor() && key === 'projects' ? 'nav.my_projects' : NAV_KEY[key];
+    const a = h('a', { href }, icon(ic, 22), t(navKey, label), badge);
     links[key] = { a, badge };
     rail.appendChild(a);
   }
@@ -158,15 +162,27 @@ function buildShell() {
       icon('command', 16), t('top.go_to', 'Go to'), h('span', { class: 'kbd' }, 'Ctrl K')),
     h('button', { class: 'btn ghost icon', id: 'help-btn', 'aria-label': t('top.help', 'Help for this screen (F1)'), title: t('top.help', 'Help for this screen (F1)'), onclick: () => helpDialog(currentKey) }, icon('help', 18)),
     notificationBell(), avatar);
+  const embedBar = h('nav', { class: 'cad-embed-bar', 'aria-label': 'CAD pane navigation' },
+    h('button', { class: 'btn ghost sm', title: 'Back', onclick: () => history.back() }, icon('back', 14), 'Back'),
+    h('a', { class: 'btn primary sm', href: '#/addin?pane=1', title: 'Return to Active CAD & Assembly tools' }, icon('cube', 14), 'CAD'),
+    h('a', { class: 'btn ghost sm', href: '#/files' }, 'Files'),
+    h('a', { class: 'btn ghost sm', href: '#/projects' }, 'Projects'),
+    h('a', { class: 'btn ghost sm', href: '#/boms' }, 'BOMs'),
+    h('a', { class: 'btn ghost sm', href: '#/search' }, icon('search', 14)),
+    h('span', { class: 'spacer' }),
+    h('button', { class: 'btn ghost sm', title: 'Open this page in your web browser', onclick: () => {
+      if (window.koshaHost?.call) window.koshaHost.call('openExternal', { url: location.href }).catch(() => {});
+      else window.open(location.href, '_blank', 'noopener');
+    } }, icon('external', 14)));
   const page = h('main', { class: 'page', id: 'page', tabindex: '-1' });
-  const app = h('div', { class: 'app' }, rail, h('div', { class: 'main' }, top, page, pinStrip()));
+  const app = h('div', { class: 'app' }, rail, h('div', { class: 'main' }, embedBar, top, page, pinStrip()));
   mount(root, app);
   shell = { links, titleEl, page, modeBtns, q };
   setMode(S.mode, false);
   refreshBadges();
   const list = (isVendor() ? VENDOR_NAV : NAV).map(([key, label, ic, href]) => [t(NAV_KEY[key], label), ic, href]);
   if (S.user.role === 'admin' || S.user.role === 'approver') list.push([t('nav.admin', 'Admin'), 'admin', '#/admin']);
-  if (can('engineer') && !isVendor()) list.push(['Transmittals', 'external', '#/transmittals'], ['My share links', 'link', '#/shares'], ['Machines', 'cube', '#/machines'], ['Change requests', 'change', '#/ecrs'], ['Projects', 'layers', '#/projects'], ['Recycle bin', 'trash', '#/bin']);
+  if (can('engineer') && !isVendor()) list.push(['Transmittals', 'external', '#/transmittals'], ['My share links', 'link', '#/shares'], ['Machines', 'cube', '#/machines'], ['Change requests', 'change', '#/ecrs'], ['Recycle bin', 'trash', '#/bin']);
   if (!isVendor()) list.push([t('shop.title', 'Shop view'), 'qr', '#/shop']);
   setScreens(list);
   maybeStartTour();
@@ -274,7 +290,11 @@ function signedIn(r) {
   applyTheme(currentTheme());
   localStorage.setItem('kosha.token', r.token);
   shell = null;
-  location.hash = store('lastRoute') && store('lastRoute') !== '#/login' && !isVendor() ? store('lastRoute') : homeRoute();
+  if (window.koshaHost?.isCadPane) {
+    location.hash = '#/addin?pane=1';
+  } else {
+    location.hash = store('lastRoute') && store('lastRoute') !== '#/login' && !isVendor() ? store('lastRoute') : homeRoute();
+  }
   route();
 }
 
@@ -351,6 +371,13 @@ async function route() {
   closeViewer();
   document.querySelectorAll('dialog[open]').forEach(d => { d.close(); d.remove(); });
   const hash = location.hash || '#/home';
+  // The WebView2 Task Pane gets two clean modes:
+  //  - .cad-pane on #/addin (the compact 4-tab CAD workbench)
+  //  - .cad-embedded on every other Kosha page opened inside WebView2 (scrollable + sticky Back/CAD nav bar)
+  const isAddinRoute = hash.split('?')[0] === '#/addin';
+  const inCadHost = Boolean(window.koshaHost?.isCadPane);
+  document.body.classList.toggle('cad-pane', isAddinRoute);
+  document.body.classList.toggle('cad-embedded', !isAddinRoute && inCadHost);
   if (await returnFromSso(hash)) return;
   if (hash.startsWith('#/share/')) {          // a share link opened by someone outside the company: no sign-in
     shell = null;
